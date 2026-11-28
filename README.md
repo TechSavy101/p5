@@ -1,53 +1,68 @@
-# P5 starter pack
+# P5: The Final Race (Group N)
 
-The race page is the specification.
+A classical stack built from our Projects 2b–4: the training map as a prior, a
+depth-based opening detector (our P4 gap finder, now fed the metric depth P5
+gives us), a fused estimate per window, and a smooth path through every window
+that the drone follows without stopping (spline and speed-profile ideas from
+Group 3's P5 in the course's public repo). No learning, so there are no weights
+and no training code.
+
+In our simulator runs (CPU renders of the training splat, the official
+collision map, a 0.25 s velocity-lag model of the drone) it scores 100/100 in
+about 22 s, never closer than 19 cm to an obstacle, also with every window
+moved by up to 0.4 m and 25°.
+
+## Submission tree
 
 ```
-p5_starter/
-├── install.md              set up first
-├── scene/                  the training course, a5_train: the map for the race
-│   └── course.json         the race as scored: the windows, the run back, the finish line
-├── Code/                   yours: copy into your own folder and edit
-│   ├── Wrapper.py          flies your policy through the race in the simulator (the file we run)
-│   ├── policy_template.py  the race, one leg at a time: fill in the TODOs
-│   ├── course_map.py       the training map: every leg in race order, and where it stood
-│   └── fpv.py              records what the camera saw, for FPVVideo.mp4
-└── tools/                  ours: use them, do not submit them
-    ├── check_setup.py      checks your setup
-    ├── make_contract.py    writes p5_contract.json: your camera and action
-    ├── make_course.py      writes a scene's course.json
-    ├── fly.py              ros_node with 3-minute runs: fly with this
-    ├── render_views.py     renders the camera's view at poses you pick
-    ├── cpu_renderer.py     renders the splat without a GPU, slowly
-    └── splat_cpu.py        the maths behind it
+p5_GroupN/
+├── Code/
+│   ├── Wrapper.py            the file to run: the starter's, default --policy set to policy:FinalRacer
+│   ├── policy.py             FinalRacer: the starter's policy_template.py with the TODOs filled
+│   ├── perception.py         ApertureFinder: the depth gap finder (our P4 one, rebuilt on depth)
+│   ├── control.py            our P2b position PID and P3 yaw controller (unchanged from P4)
+│   ├── trajectory.py         smooth path through the windows + speed profile
+│   ├── imgops.py             image helpers for perception (OpenCV / scipy / numpy)
+│   ├── check_perception.py   runs perception on render_views.py output (testing)
+│   ├── course_map.py         the starter's, unchanged: the training map
+│   ├── fpv.py                the starter's, unchanged: the FPV recorder
+│   └── policy_template.py    re-exports policy.py, so starter commands naming it still work
+├── Report.pdf
+├── FPVVideo.mp4
+├── RunVideo.mp4
+└── README.md
 ```
 
-## Steps
+All paths are relative. No weights, data, scene or starter files beyond the
+three the code imports (`Wrapper.py`, `course_map.py`, `fpv.py`).
 
-Keep this folder next to your own (`~/rbe595/p5_starter`, `~/rbe595/p5_Group1`).
-In this folder:
+## Run it
+
+Keep the starter pack next to this folder, named `p5_starter`:
+
+```
+~/rbe595/
+├── p5_starter/        the starter pack (scene/, tools/, p5_contract.json)
+└── p5_GroupN/         this folder
+```
+
+(Or point to it from anywhere: `--pack PATH` or `export P5_PACK=PATH`.)
+
+**Simulator:** `Code/Wrapper.py`. From this folder:
 
 ```bash
-python3 tools/make_contract.py    # 1. write p5_contract.json; --width sets the resolution
-python3 tools/check_setup.py      # 2. check the setup
+python3 Code/Wrapper.py --worker-port 7790          # lab PC, render server running
+python3 Code/Wrapper.py --worker-python PYTHON      # a GPU on this machine (Turing)
+python3 Code/Wrapper.py --cpu                       # anywhere, slow (seconds per frame)
+python3 Code/Wrapper.py --cpu --scene PATH/TO/race_day_scene     # another scene
 ```
 
-Copy `Code/` into your folder, bring in your P3 detector, your P4 gap finder
-and your P2b controller, fill in the TODOs, and in your folder fly the race in
-the simulator with one of:
+Every argument has a default. `--scene` defaults to the starter's training
+scene; the policy always reads the *training* map (`course_map.py`) and never
+the scene it is flown in. Output: `run.json`, `run.png`, `fpv/<run>/`.
 
-```bash
-python3 Code/Wrapper.py --worker-port 7790        # 3. on the lab PC, with the render server running
-python3 Code/Wrapper.py --worker-python PYTHON    #    on your own GPU (Turing: install.md)
-python3 Code/Wrapper.py --cpu                     #    anywhere, at seconds per frame
-```
-
-It prints the stages you completed, your points and your time, and writes
-`run.json`, `run.png` and `fpv/<run>/`.
-
-To fly, in the lab container, with the render server running: first the hover
-dry run `check_setup.py` prints, then this from your folder, then again without
-`--dry-run` (full procedure: the course site's Deployment page):
+**Drone:** `tools/fly.py` from the starter flies class **`policy:FinalRacer`**.
+From this folder, in the lab container, with the render server running:
 
 ```bash
 PYTHONPATH=Code:$PYTHONPATH python3 ../p5_starter/tools/fly.py \
@@ -58,43 +73,148 @@ PYTHONPATH=Code:$PYTHONPATH python3 ../p5_starter/tools/fly.py \
   --esdf        ../p5_starter/scene/a5_train_esdf.npy \
   --clearance-m 0.05 \
   --worker-port 7790 \
-  --policy      policy_template:FinalRacer \
+  --policy      policy:FinalRacer \
   --hold-altitude-m 0.7 \
   --log         run.json \
   --dry-run
 ```
 
-`fly.py` is `ros_node` with one change: a run ends after 3 minutes
-(`--max-duration-s`, default 180) instead of 2. Every other flag is
-`ros_node`'s.
+then the same without `--dry-run`. `policy_template:FinalRacer` is the same
+class. `policy:HoverHere` is the hover check.
 
-## Notes
+Options, by environment variable so the commands above do not change:
 
-- **The race.** `scene/course.json` lists every leg in order: `gate_1`,
-  `gate_2`, `gate_3` (stage 1), `window` (stage 2), then the run back (stage 3):
-  `window_back`, `gate_3_back`, `gate_2_back`, `gate_1_back`, and the `finish`
-  line, 0.25 m in front of the start and 1.5 m wide. A leg counts when the
-  drone's centre crosses its opening in its direction, and only the next leg
-  can count. `Wrapper.py` prints the points as the race page counts them.
-- **The map.** `course_map.load_map()` gives you every leg and where it stood
-  in this training scene, and your flight code may use it. On race day the
-  windows are moved and turned and the unknown window's hole can change, so
-  where each window is must come from your perception. Do not read the
-  race-day scene's files, or the gate fields of `state`: `Wrapper.py` hands
-  your policy a state without them, and `--gates` is only there to score the
-  run.
-- **The run back.** From behind, the windows are white boards with a few
-  squares and sticky notes on them: your P3 detector has never seen that side.
-  There is more than a metre of free space behind the unknown window to stop
-  and turn round in.
-- **Training data.** Anything you like, including renders of this training
-  scene (`Wrapper.py`, `render_views.py`, the FPV frames). The race-day scene
-  is a different capture, of the moved windows.
-- **Frames.** `state.position_m` is in scene metres. Our scenes are stored in
-  the Vicon frame: origin at the L tape, x down the course, z up from the
-  floor. Your velocity goes out in the body frame.
-- **Timing.** The loop runs at 15 Hz. On the lab PC, rendering and `act()`
-  share each 66 ms frame; `Wrapper.py` prints how long `act()` took.
-- **FPV video.** Each run leaves `fpv/<run>/frame_*.png`, also after `fly.py`.
-  Make the video with
-  `ffmpeg -framerate 15 -i fpv/<run>/frame_%05d.png -pix_fmt yuv420p FPVVideo.mp4`.
+| variable | default | what |
+|---|---|---|
+| `P5_SPEED_SCALE` | `1.0` | multiplies every speed (and the acceleration limits, down to half). Use `0.5` for the first real flights. |
+| `P5_MAP_JITTER` | off | `"0.3,20,1"`: move every window *in the map the policy reads* by up to 0.3 m and turn it up to 20°, seed 1. The windows in the scene stay put, so this tests that the policy flies to what it sees, not to the map. |
+| `P5_PACK` | `../../p5_starter` from `Code/` | the starter pack (where the training map is read from). |
+
+The camera resolution is the contract's (`tools/make_contract.py`, default
+320 × 213). Perception subsamples to about 160 px wide, so any width works.
+
+## Check perception alone
+
+```bash
+cd ../p5_starter && python3 tools/render_views.py --cpu --out ../p5_GroupN/views && cd -
+python3 Code/check_perception.py --views views
+```
+
+prints, for the start and 1 m before every leg (front and back), how far the
+found opening is from the training map's, and writes `views/check_NN.png`
+(RGB | depth | detection).
+
+## How the code is arranged
+
+`policy.py` is the starter's `policy_template.py` with its TODOs filled; the
+starter's text, helpers and comments are kept as they were, and everything we
+added is marked "ours". Where each TODO went:
+
+| starter TODO | what we put there |
+|---|---|
+| `__init__`: LOAD YOUR NETWORKS | no networks: builds the `ApertureFinder` (`perception.py`) |
+| `detect_window()`: YOUR P3 DETECTOR | the same depth gap finder, for the racing windows, front and back |
+| `find_gap()`: YOUR P4 GAP FINDER | the depth gap finder: the hole with the largest inscribed circle |
+| `locate()`: WHERE IS IT | checks each detection against our estimate of the leg and folds it in |
+| `velocity_to()`: YOUR P2B CONTROLLER | our P2b PID (`control.py`), used to hover in place |
+| `act()`: THE RACE | the state machine and the path following (below) |
+
+The modes are the starter's names: `search` (window not yet seen) →
+`approach` (seen, estimate locked) → `through` (estimate frozen, committed) →
+next leg; `turn` behind the unknown window; `finish`; `done`. `align` is part
+of the path: its last straight, square-on stretch before each window.
+
+### Perception (`perception.py`)
+
+One detector for all nine legs, steps numbered as in the code:
+
+1–2. Back-project the depth image (subsampled to ~160 px wide) to world
+   points using the drone's pose (camera model and conventions as in the
+   starter's helpers).
+3. Keep points near the expected window (a box around the prior along its
+   normal, sideways and in height; tighter once locked), above the floor.
+4. RANSAC a near-vertical plane (|n_z| < 0.3), refit by SVD: the board.
+   Board pixels = plane inliers.
+5. Hull = the filled convex hull of the board pixels.
+6. Holes = pixels inside the hull more than 0.20 m **behind** the plane, or
+   empty (no depth), or very dark. (The splat fills some openings with black
+   floaters at the board's depth, mostly seen from behind; the boards are not
+   black, so dark pixels inside the hull are treated as opening.)
+7. Distance transform of the holes.
+8. Each hole's largest inscribed circle in metres; the hole with the biggest
+   circle wins, and anything under 0.10 m is rejected. This is P4's rule: fly
+   the gap the drone fits through, not the decoys.
+9. The circle centre (or the hole's centroid when they agree, i.e. a square
+   opening), intersected with the plane, is the opening centre; the plane
+   normal, flipped to point along the flight, is the direction to fly.
+
+It needs no texture, so it works on the printed fronts and on the white backs
+our P3 network never saw. On renders of the training scene from 48 poses
+(0.7–1.6 m, up to 0.25 m sideways, up to 12° of yaw, every window, front and
+back) the found centre was within 5.4 cm of the map's in every case where the
+window was in view (44 of 48); where the view was blocked it returned nothing
+rather than a wrong answer. It takes about 5–15 ms per frame.
+
+### Estimation (`policy.py`: `estimate()`, `locate()`)
+
+* **Priors.** Outbound windows start from the training map. On the run back,
+  each window starts from the pose *we measured* on the way out (the windows
+  do not move during a run), and detections from behind may move it by at
+  most 0.12 m.
+* **Fusion.** A detection is kept if its normal is within 40° of the estimate
+  and its centre within 0.55 m (first detection) or 0.25 m (locked) of it.
+  If the image frame cuts the hole on one side, only the other axis is used.
+  Running average with weight max(0.25, 1/(n+1)). Locked after 2 detections,
+  frozen 0.30 m before the opening.
+
+### Motion (`policy.py`: `follow_leg()`, `trajectory.py`)
+
+* **Path.** Every tick, a cubic Hermite spline from the drone (starting
+  tangent = its current velocity, so rebuilding the path never kinks it)
+  through: the exit point of the window just flown (until we are past it),
+  the next window's pre-point, its centre and its exit, with the window's
+  normal as the tangent at all three, so the drone crosses square on. The
+  pre-point is 0.55 m before a racing window (0.70 m for the unknown window),
+  pulled in to as little as 0.40 m so that it stays 0.30 m past the board just
+  flown through (the course zig-zags).
+* **Speed.** Pure pursuit on the path (the command points at a point 0.2–0.55 m
+  ahead along it), at min(cruise 1.2 m/s, 0.9 m/s near a window, 0.4 m/s
+  while the next window has not been seen, the bend limit √(a_lat/κ) with
+  a_lat = 1.3 m/s², and braking limits so every bend and stop ahead can still
+  be made). An S-curve profile: the acceleration chases the speed error, is
+  capped at 1.5 m/s², and may itself change by at most 8 m/s³ (jerk limit).
+  Yaw acceleration is capped at 5 rad/s².
+* **Run-in.** Once past the pre-point, a cross-track term (1.2 /s, capped at
+  0.3 m/s) pulls the drone onto the window's axis, and the speed drops (to as
+  little as 35%) while it is more than 4 cm off it, so it crosses centred.
+* **Yaw.** Looks at a point 1 m beyond the next window: towards the window
+  from afar, square with it close in. Within the runtime's cap (1.5 rad/s).
+* **search fallback.** If a window is still not seen at its pre-point, the
+  drone stops there and sweeps the yaw for up to 6 s, then flies on the prior.
+* **turn.** Behind the unknown window it brakes 0.6 m past it, turns round,
+  and carries on once slow and within 80° of facing back.
+* **finish.** The line is fixed relative to the start: no perception needed.
+
+Ideas taken from Group 3's P5 (the course's public repo): a spline through the
+waypoints instead of point-to-point moves, and trapezoidal speed profiles
+with an acceleration cap tracked with velocity feedforward. We make both
+receding-horizon because our waypoints move as perception refines them, and
+add a jerk limit (S-curve instead of trapezoid).
+
+### Rules
+
+The policy reads `obs`, `state.position_m`, `state.yaw_rad`, `state.t_s` and
+the training map through `course_map.py`. It never reads `state.gate_index`,
+`gate_distance_m`, `gate_bearing_rad` or any file of the scene being flown.
+
+## References
+
+* Our Projects 2b (PID position loop), 3 (yaw controller, mode-based state
+  machine) and 4 (plane fit, holes behind the plane inside the hull, largest
+  gap by inscribed circle).
+* A. M. Andrew, "Another efficient algorithm for convex hulls in two
+  dimensions," 1979 (monotone chain, numpy fallback in `imgops.py`).
+* Group 3, RBE595 Hands-On Aerial Robotics, Project 5 (public course
+  repository): B-spline trajectory through waypoints, trapezoidal velocity
+  profiles. Ideas adapted, no code copied.
+* OpenCV (`connectedComponents`, `distanceTransform`, `convexHull`), when installed.

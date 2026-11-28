@@ -1,0 +1,42 @@
+{
+  // Copy to ~/rbe595/.vscode/launch.json. Rename p5_GroupN below to your folder's name.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "P5: check setup",
+      "type": "debugpy", "request": "launch",
+      "program": "${workspaceFolder}/p5_starter/tools/check_setup.py",
+      "args": ["--pack", "${workspaceFolder}/p5_starter", "--code", "${workspaceFolder}/p5_GroupN/Code"],
+      "cwd": "${workspaceFolder}/p5_GroupN", "console": "integratedTerminal"
+    },
+    {
+      "name": "P5: check perception (render_views output in views/)",
+      "type": "debugpy", "request": "launch",
+      "program": "${workspaceFolder}/p5_GroupN/Code/check_perception.py",
+      "args": ["--views", "views"],
+      "cwd": "${workspaceFolder}/p5_GroupN", "console": "integratedTerminal"
+    },
+    {
+      "name": "P5: Wrapper, CPU, 160 px (quick)",
+      "type": "debugpy", "request": "launch",
+      "program": "${workspaceFolder}/p5_GroupN/Code/Wrapper.py",
+      "args": ["--cpu", "--contract", "${workspaceFolder}/p5_starter/p5_contract_160.json"],
+      "cwd": "${workspaceFolder}/p5_GroupN", "console": "integratedTerminal"
+    },
+    {
+      "name": "P5: Wrapper, CPU, moved windows",
+      "type": "debugpy", "request": "launch",
+      "program": "${workspaceFolder}/p5_GroupN/Code/Wrapper.py",
+      "args": ["--cpu", "--contract", "${workspaceFolder}/p5_starter/p5_contract_160.json"],
+      "env": {"P5_MAP_JITTER": "0.3,20,1"},
+      "cwd": "${workspaceFolder}/p5_GroupN", "console": "integratedTerminal"
+    },
+    {
+      "name": "P5: Wrapper, render server :7790 (lab PC)",
+      "type": "debugpy", "request": "launch",
+      "program": "${workspaceFolder}/p5_GroupN/Code/Wrapper.py",
+      "args": ["--worker-port", "7790"],
+      "cwd": "${workspaceFolder}/p5_GroupN", "console": "integratedTerminal"
+    }
+  ]
+}

@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Your P5 policy: the whole race, one leg at a time. Fill in the TODOs.
+
+    python3 Code/Wrapper.py                                    # in the simulator
+    tools/fly.py ... --policy policy_template:FinalRacer        # on the drone
+
+act(obs, state) is called 15 times a second with
+
+    obs.rgb          (H, W, 3) float32 in [0, 1]
+    obs.depth_m      (H, W) float32, metres along the camera axis. Far walls
+                     read more than 4 m; pixels where the splat has nothing
+                     read 4.0
+    state.t_s        seconds since the run started
+    state.position_m, state.velocity_ms
+                     scene metres and m/s (our scenes are stored in Vicon metres)
+    state.yaw_rad    heading, counter-clockwise from +x
+
+and returns Action("velocity", "body_flu", [vx, vy, vz], yaw_rate_rad_s=w):
+m/s in the body frame (x forward, y left, z up) and a counter-clockwise yaw
+rate in rad/s. The camera sits at the drone's centre, looks along body +x and
+turns with it.
+
+self.race is the training map (course_map.py): every leg of the race in order,
+with where it stood in the training scene. Use it as a prior. On race day the
+windows are moved and turned, so where they are must come from obs. Do not
+read the race-day scene's files, or state.gate_index, state.gate_distance_m or
+state.gate_bearing_rad.
+
+Our approach (this file is the starter's policy_template.py with the TODOs
+filled, saved as policy.py as the submission tree asks; policy_template.py
+re-exports it, so both names fly the same class):
+
+    python3 Code/Wrapper.py                                    # simulator (default policy:FinalRacer)
+    tools/fly.py ... --policy policy:FinalRacer                # on the drone
+
+  perception   One detector for every leg (perception.py, ApertureFinder): our
+               P4 gap finder rebuilt on the metric depth P5 gives us. Depth ->
+               world points near where we expect the window -> RANSAC board
+               plane -> holes behind the plane inside the board's hull -> the
+               hole with the largest inscribed circle. It works on the printed
+               fronts, the unknown window and the white backs alike, so
+               detect_window() and find_gap() both call it. No networks.
+  locate       Folds each detection into one estimate per leg (centre, normal,
+               how many detections): gated against the estimate, averaged,
+               frozen 0.30 m before the opening. Outbound legs start from the
+               training map; on the run back each window starts from what we
+               measured on the way out (windows do not move during a run).
+  motion       A smooth path (trajectory.py: cubic Hermite spline) from the
+               drone through the window's pre-point, centre and exit, rebuilt
+               every tick, followed by pure pursuit with a speed profile
+               (cruise / bend / braking limits, acceleration and jerk caps).
+               Spline + speed-profile idea from Group 3's P5 (course repo).
+  modes        search (window not yet seen; stop and sweep the yaw if still
+               blind at its pre-point) -> approach (seen) -> through (frozen,
+               committed) -> next leg; turn behind the unknown window; finish;
+               done. The same mode names as the TODO list in act().
+  control      Our P2b position PID (control.py) holds position when hovering;
+               our P3 yaw controller turns the camera.
+
+Environment variables (so the commands above do not change):
+  P5_SPEED_SCALE=0.5     every speed x 0.5: the first real flights
+  P5_MAP_JITTER=0.3,20,1 move every window in the map we read by up to 0.3 m
+                         and 20 deg (seed 1): tests that we fly to what we see
+"""
+import math
+import os
+
+import numpy as np
+
+from splat_hitl.commands import Action
+from splat_hitl.policy import Policy
+
+from course_map import load_map
+from fpv import FpvRecorder
+
+# ours
+from control import PositionController, YawController   # P2b position PID, P3 yaw controller
+from perception import ApertureFinder                    # the depth gap finder (P4, rebuilt)
+from trajectory import SpeedShaper, build_path           # smooth path + speed profile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FOV_X_DEG = 60.656255852364644         # fixed: the drone camera's field of view
+
+# --- ours ------------------------------------------------------------------------
+# speeds. P5_SPEED_SCALE=0.5 halves every speed: fly the real drone slowly
+# first, then raise it as the runs stay clean (the race page, section 7.2, tip 10)
+SPEED = float(os.environ.get("P5_SPEED_SCALE", "1.0"))
+V_CRUISE = 1.20 * SPEED                 # m/s between windows, window located
+V_GATE = 0.90 * SPEED                   # m/s from 0.8 m before a window to just past it
+V_UNLOCKED = 0.40 * SPEED               # m/s while the next window has not been seen yet
+A_MAX = 1.5 * max(SPEED, 0.5)           # m/s^2, how fast the commanded velocity may change
+A_LAT = 1.3 * max(SPEED, 0.5)           # m/s^2, sideways acceleration allowed in bends
+J_MAX = 8.0                             # m/s^3 jerk limit: S-curve speed profile (None: trapezoid)
+VZ_MAX = 0.50                           # m/s vertical
+K_LAT = 1.2                             # 1/s, pull onto the window's axis on the run-in
+LAT_OK = 0.04                           # m off the axis: full speed through the window
+LAT_SLOW = 0.20                         # m: speed falls to 35% this far beyond LAT_OK
+CORR_MAX = 0.30                         # m/s, cap on that pull
+YAW_RATE_MAX = 1.5                      # rad/s (the runtime caps 90 deg/s = 1.57)
+YAW_ACC_MAX = 5.0                       # rad/s^2, smooths the yaw command
+TURN_EXIT_DEG = 80.0                    # leave the about-turn this close to facing back
+# geometry of each leg, all along the window's normal (negative = before it)
+D_PRE = {"racing": 0.55, "unknown": 0.70, "unknown_back": 0.45}   # straight run-in, m
+D_PRE_MIN = 0.40                        # the run-in is never shorter than this
+PREV_CLEAR_M = 0.30                     # a pre-point lies this far past the board just flown
+D_COMMIT = 0.30                         # estimate frozen this far before the opening
+D_EXIT = {"racing": 0.35, "unknown": 0.60, "unknown_back": 0.35, "finish": 0.5}  # exit point, m
+GATE_ZONE = (-0.80, 0.30)               # along-normal span where speed is capped at V_GATE
+LOOK_BEYOND = 1.0                       # yaw at a point this far past the window: at it from
+                                        # afar, square with it close in
+Z_MIN, Z_MAX = 0.25, 1.70               # waypoint heights are kept inside the net
+# estimate fusion
+HITS_LOCK = 2                           # detections before the estimate is trusted ("locked")
+NO_DETECT_RANGE = 0.45                  # closer than this the hole is clipped: stop detecting
+JUMP_UNLOCKED = 0.55                    # max jump from the map prior to a first detection, m
+JUMP_LOCKED = 0.25                      # max jump once locked, m
+BACK_SHIFT_MAX = 0.12                   # run back: max move of the outbound measurement, m
+CLIP_MAX = 0.03                         # a hole side cut by the image frame over more than this
+                                        # fraction makes that axis untrustworthy
+SCAN_S = 6.0                            # seconds of yaw sweep before flying on the prior alone
+
+
+# --------------------------------------------------------------------------- #
+# Geometry helpers (starter)
+# --------------------------------------------------------------------------- #
+def camera_matrix(width, height, fov_x_deg=FOV_X_DEG):
+    """Pinhole intrinsics of the drone camera: square pixels, centre at the middle."""
+    f = 0.5 * width / math.tan(math.radians(fov_x_deg) / 2.0)
+    return np.array([[f, 0.0, width / 2.0],
+                     [0.0, f, height / 2.0],
+                     [0.0, 0.0, 1.0]])
+
+
+def pixel_to_camera(u, v, depth_m, K):
+    """Pixel (u, v) at depth z -> camera frame (x right, y down, z forward).
+
+    Pixel (i, j) covers [i, i + 1) x [j, j + 1): its centre is (i + 0.5, j + 0.5).
+    """
+    u, v, z = (np.asarray(a, float) for a in (u, v, depth_m))
+    return np.stack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z], axis=-1)
+
+
+def camera_to_world(p_cam, state):
+    """Camera frame -> world. Uses the yaw only; roll and pitch are a few degrees."""
+    p = np.asarray(p_cam, float)
+    body = np.stack([p[..., 2], -p[..., 0], -p[..., 1]], axis=-1)        # FLU
+    c, s = math.cos(state.yaw_rad), math.sin(state.yaw_rad)
+    world = np.stack([c * body[..., 0] - s * body[..., 1],
+                      s * body[..., 0] + c * body[..., 1], body[..., 2]], axis=-1)
+    return np.asarray(state.position_m, float) + world
+
+
+def world_to_body(v_world, yaw_rad):
+    """World velocity -> body (x forward, y left, z up)."""
+    v = np.asarray(v_world, float)
+    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+    return np.array([c * v[0] + s * v[1], -s * v[0] + c * v[1], v[2]])
+
+
+def wrap_pi(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def yaw_towards(point_world, state, gain=1.0, max_rate=1.0):
+    """A yaw rate (rad/s) that turns the camera towards a world point."""
+    d = np.asarray(point_world, float) - np.asarray(state.position_m, float)
+    err = wrap_pi(math.atan2(d[1], d[0]) - state.yaw_rad)
+    return float(np.clip(gain * err, -max_rate, max_rate))
+
+
+def heading(vec):
+    """(ours) The yaw (rad, counter-clockwise from +x) of a world direction."""
+    return math.atan2(float(vec[1]), float(vec[0]))
+
+
+def horiz_unit(n):
+    """(ours) A direction with its height part removed, made unit length.
+    Window normals are horizontal: the boards stand upright."""
+    n = np.asarray(n, float).copy()
+    n[2] = 0.0
+    return n / max(np.linalg.norm(n), 1e-9)
+
+
+# --------------------------------------------------------------------------- #
+# Estimation helpers (ours)
+# --------------------------------------------------------------------------- #
+class Estimate:
+    """Where we think one leg's opening is.
+
+    c       the opening's centre, world metres
+    n       the direction to fly through it (horizontal, unit)
+    hits    how many detections have been folded in (HITS_LOCK or more: locked)
+    anchor  run back only: the centre measured on the way out; detections from
+            behind may move c at most BACK_SHIFT_MAX away from it
+    frozen  True once committed: no more updates
+    """
+
+    def __init__(self, centre, normal, hits=0, anchor=None):
+        self.c = np.asarray(centre, float).copy()
+        self.n = horiz_unit(normal)
+        self.hits = int(hits)
+        self.anchor = None if anchor is None else np.asarray(anchor, float).copy()
+        self.frozen = False
+
+    def along(self, p):
+        """Signed distance of p along the normal: negative before the opening,
+        positive once through it."""
+        return float(np.dot(np.asarray(p, float) - self.c, self.n))
+
+    def lateral(self, p):
+        """In-plane offset of p from the centre (3-vector: sideways and height)."""
+        e = np.asarray(p, float) - self.c
+        return e - np.dot(e, self.n) * self.n
+
+
+# --------------------------------------------------------------------------- #
+# The policy (starter class, TODOs filled)
+# --------------------------------------------------------------------------- #
+class FinalRacer(Policy):
+    """Your P3 detector, your P4 gap finder and your P2b controller, one leg at a time.
+
+    (ours) No P3 network: our P4 gap finder, rebuilt on depth, finds every
+    window (front, unknown, back). See the module docstring for the outline.
+    """
+
+    name = "p5_final_racer"
+    # Once your networks are fixed at one resolution, set this to your contract's
+    # PolicyContract.load("p5_contract.json").observation.sensor.fingerprint()
+    # and the runtime will refuse to fly it through any other camera.
+    sensor_fingerprint = None
+
+    def __init__(self, record_fpv=True, verbose=True):
+        ######## TODO - LOAD YOUR NETWORKS ########
+        # Your P3 window detector, and whatever your P4 gap finder needs. Keep
+        # the weights next to this file and load them by a path built from HERE,
+        # e.g. onnxruntime.InferenceSession(os.path.join(HERE, "weights",
+        # "window.onnx")). Load once, here: never inside act().
+        self.net = None
+        # ours: no networks and no weights. Perception is geometry on the depth
+        # image (perception.py), so the only thing to build once is the finder.
+        self.finder = ApertureFinder()
+        ######## END TODO ########
+        self.race = load_map()          # the training map: a prior, not the truth
+        self.fpv = FpvRecorder(max_frames=2700) if record_fpv else None   # ours: 3 min at 15 Hz
+        self.K = None
+        # ours
+        self.verbose = verbose          # print mode changes and window crossings
+        self.yawc = YawController(kp=2.5, max_rate=YAW_RATE_MAX)           # P3 yaw controller
+        self.hold_ctrl = PositionController(max_speed=0.3, max_climb=0.3)   # P2b PID, for hovering
+        self.priors = self._make_priors()   # {window name: (centre, normal)}: the map, maybe jittered
+        self.reset()
+
+    def reset(self):
+        """Called once before each run. Reset the state machine here."""
+        self.leg = 0                # index into self.race.legs: what you fly through next
+        self.mode = "search"
+        self.target = None          # your estimate of where that leg really is
+        # ours
+        self.est = {}               # leg index -> Estimate; made from the prior on first use
+        self.prev_exit = None       # (point, direction) just past the window flown last:
+                                    # the first waypoint of the next path, until passed
+        self.hold = None            # where to hover while braking / done
+        self.scan_t0 = None         # when the yaw sweep (search fallback) started
+        self.yaw_rate_prev = 0.0    # last yaw-rate command, for the yaw-acceleration limit
+        self.t_prev = None          # time of the last act() call
+        self.shaper = SpeedShaper(a_max=A_MAX, a_lat=A_LAT, vz_max=VZ_MAX, j_max=J_MAX)
+        self.hold_ctrl.reset()
+
+    @property
+    def next_leg(self):
+        """The leg you are flying to (a course_map.Leg), or None when the race is over."""
+        return self.race.legs[self.leg] if self.leg < len(self.race.legs) else None
+
+    # -- bookkeeping (ours) -----------------------------------------------------
+    def log(self, state, msg):
+        if self.verbose:
+            print("%6.2f s  [policy] %s" % (state.t_s, msg))
+
+    def set_mode(self, mode, state):
+        """Change self.mode, printing the change once."""
+        if mode != self.mode:
+            leg = self.next_leg
+            self.log(state, "%-8s -> %-8s (%s)" % (self.mode, mode, leg.name if leg else "-"))
+        self.mode = mode
+
+    def _make_priors(self):
+        """{window name: (centre, normal)} from the training map: the prior for
+        each window on the way out. With P5_MAP_JITTER="shift_m,deg[,seed]" each
+        window is moved by up to shift_m and turned by up to deg, to test that
+        the policy flies to the windows it sees, not to the map."""
+        pri = {l.name: (l.centre.copy(), l.normal.copy()) for l in self.race.legs
+               if not l.back and l.kind != "finish"}
+        spec = os.environ.get("P5_MAP_JITTER")
+        if spec:
+            parts = [float(x) for x in spec.split(",")]
+            shift, deg = parts[0], parts[1]
+            rng = np.random.default_rng(int(parts[2]) if len(parts) > 2 else 0)
+            for k, (c, n) in pri.items():
+                a = math.radians(rng.uniform(-deg, deg))                  # turn
+                ca, sa = math.cos(a), math.sin(a)
+                n2 = np.array([ca * n[0] - sa * n[1], sa * n[0] + ca * n[1], n[2]])
+                d = rng.uniform(-1, 1, 2)                                 # shift, on the floor
+                d = d / max(np.linalg.norm(d), 1e-9) * rng.uniform(0, shift)
+                pri[k] = (c + np.array([d[0], d[1], 0.0]), n2)
+            print("policy: map jittered by up to %.2f m / %.0f deg (seed %s)" % (shift, deg, parts[2:] or 0))
+        return pri
+
+    @staticmethod
+    def _kind(leg):
+        """The leg's kind, with the unknown window's back told apart (its own
+        run-in and exit lengths)."""
+        return "unknown_back" if (leg.kind == "unknown" and leg.back) else leg.kind
+
+    def estimate(self, i):
+        """The estimate for leg i, made from its prior on first use:
+        outbound -> the (training) map; run back -> what we measured on the way
+        out, flipped (anchored); finish -> the map (it is fixed to the start)."""
+        if i in self.est:
+            return self.est[i]
+        leg = self.race.legs[i]
+        if leg.kind == "finish":
+            e = Estimate(leg.centre, leg.normal, hits=99)
+        elif leg.back:
+            front = leg.name[:-len("_back")]
+            j = next(k for k, l in enumerate(self.race.legs) if l.name == front)
+            if j in self.est and self.est[j].hits > 0:
+                f = self.est[j]                     # what we measured on the way out
+                e = Estimate(f.c, -f.n, hits=HITS_LOCK, anchor=f.c)
+            else:                                   # never seen it: fall back on the map
+                c, n = self.priors[front]
+                e = Estimate(c, -np.asarray(n), hits=0)
+        else:
+            c, n = self.priors[leg.name]
+            e = Estimate(c, n, hits=0)
+        self.est[i] = e
+        return e
+
+    # -- perception ----------------------------------------------------------
+    def detect_window(self, rgb, depth_m, state=None):
+        """Project 3: the closest racing window in the image, or None.
+
+        Return a dict with whatever your network gives, e.g.
+        {"mask": (H, W) bool, "corners": (4, 2) pixel array}; the FPV recorder
+        draws "mask" and "corners" if present. On the run back you see the
+        windows' unprinted side, which your P3 network has never seen.
+
+        (ours) state added: the finder works in the world, so it needs the pose.
+        """
+        ######## TODO - YOUR P3 DETECTOR ########
+        # ours: the same depth gap finder as find_gap(), front and back alike
+        return self._find_opening(rgb, depth_m, state)
+        ######## END TODO ########
+
+    def find_gap(self, rgb, depth_m, state):
+        """Project 4: the gap in the unknown window that the drone fits through, or None.
+
+        The panel has a few smaller holes as well, too small to fly: find the one
+        the drone fits through, not any dark region. Same dict as detect_window.
+        """
+        ######## TODO - YOUR P4 GAP FINDER ########
+        # ours: the hole with the largest inscribed circle wins, and holes whose
+        # circle is under 0.10 m are rejected: the decoys are too small to fly
+        return self._find_opening(rgb, depth_m, state)
+        ######## END TODO ########
+
+    def _find_opening(self, rgb, depth_m, state):
+        """(ours) Run the ApertureFinder for the current leg, near its estimate.
+
+        Only while flying to a window (search / approach), before the estimate is
+        frozen, and while the opening is more than NO_DETECT_RANGE ahead: closer
+        than that the hole no longer fits in the image. Returns the finder's dict
+        ("centre", "normal", "radius_m", "clip", "mask", "corners", ...) or None.
+        """
+        leg = self.next_leg
+        if leg is None or leg.kind == "finish" or state is None:
+            return None
+        if self.mode not in ("search", "approach", "through"):
+            return None                     # turning or done: nothing to look for
+        e = self.estimate(self.leg)
+        p = np.asarray(state.position_m, float)
+        if e.frozen or -e.along(p) <= NO_DETECT_RANGE:
+            return None
+        locked = e.hits >= HITS_LOCK
+        # search box around the estimate: wide until the window is locked, then tight,
+        # so the next board down the course is never picked up
+        return self.finder.find(depth_m, p, float(state.yaw_rad), e.c, e.n, rgb=rgb,
+                                gate_along=0.35 if locked else 0.6,
+                                gate_side=0.8 if locked else 1.0,
+                                gate_up=0.7 if locked else 0.9)
+
+    def locate(self, det, depth_m, state):
+        """Detection + depth -> where the opening is in the world, or None."""
+        ######## TODO - WHERE IS IT ########
+        # Back-project its pixels with their depths (pixel_to_camera), move them
+        # to the world (camera_to_world) and find the opening's centre. A plane
+        # through the board's points gives the direction it faces.
+        # ours: the finder already did the back-projection and the plane fit
+        # (perception.py, steps 1-9) and returns the centre and the normal.
+        # Here the detection is checked against our estimate of this leg and
+        # folded into it. Returns the updated centre, or None if rejected.
+        e = self.estimate(self.leg)
+        if e.frozen:
+            return None
+        # A hole cut off by the image frame on ONE side has its centre pulled
+        # towards the visible part along that axis: keep only the other axis.
+        # Cut on both opposite sides (top and bottom) is symmetric: kept.
+        top, bottom, left, right = det.get("clip", (0.0, 0.0, 0.0, 0.0))
+        vert_bad = (top > CLIP_MAX) != (bottom > CLIP_MAX)
+        side_bad = (left > CLIP_MAX) != (right > CLIP_MAX)
+        accepted = not (vert_bad and side_bad)
+        if accepted:
+            # the hole's centroid is unbiased along an axis the frame does not cut
+            cd = np.asarray(det["centre" if not (vert_bad or side_bad) else "centroid"], float).copy()
+            if vert_bad:
+                cd[2] = e.c[2]                                  # keep our height
+            if side_bad:
+                sv = np.array([-e.n[1], e.n[0], 0.0])
+                cd += sv * float((e.c - cd) @ sv)               # keep our sideways position
+            nd = horiz_unit(det["normal"])
+            # gates: the board must face roughly the way we expect, and the centre
+            # must not jump (a big jump means another board or a bad plane)
+            jump = np.linalg.norm(e.lateral(cd)) + 0.5 * abs(e.along(cd))
+            accepted = np.dot(nd, e.n) >= math.cos(math.radians(40.0)) and \
+                jump <= (JUMP_LOCKED if e.hits >= HITS_LOCK else JUMP_UNLOCKED)
+        if not accepted:
+            det["mask"] = None                                  # only accepted detections in the FPV
+            det["corners"] = None
+            return None
+        if e.anchor is not None:
+            # run back: the outbound measurement is better (textured front);
+            # nudge it, but never more than BACK_SHIFT_MAX away
+            c = 0.85 * e.c + 0.15 * cd
+            dc = c - e.anchor
+            if np.linalg.norm(dc) > BACK_SHIFT_MAX:
+                c = e.anchor + dc / np.linalg.norm(dc) * BACK_SHIFT_MAX
+            e.c = c
+        elif e.hits == 0:
+            e.c, e.n = cd, nd                                   # first sighting replaces the map
+        else:
+            a = max(0.25, 1.0 / (e.hits + 1))                   # running average, never below 25%
+            e.c = (1 - a) * e.c + a * cd
+            e.n = horiz_unit((1 - a) * e.n + a * nd)
+        e.hits += 1
+        return e.c.copy()
+        ######## END TODO ########
+
+    # -- control -------------------------------------------------------------
+    def velocity_to(self, target_world, state):
+        """Your P2b position loop: a world target -> a world velocity in m/s."""
+        ######## TODO - YOUR P2B CONTROLLER ########
+        # ours: our P2b PID (control.py), slow limits: used to hover in place.
+        # Flying between windows uses the path follower (follow_leg) instead.
+        return self.hold_ctrl.step(state.position_m, target_world)
+        ######## END TODO ########
+
+    def pre_distance(self, i, e):
+        """(ours) Length of the straight run-in to leg i: D_PRE, but pulled in
+        (down to D_PRE_MIN) until the pre-point lies PREV_CLEAR_M past the board
+        we just flew through. The course zig-zags: a long run-in to gate_2 would
+        start inside gate_1's board."""
+        leg = self.race.legs[i]
+        D = D_PRE.get(self._kind(leg), 0.55)
+        prev = self.est.get(i - 1) if i > 0 else None
+        same_board = prev is not None and \
+            self.race.legs[i - 1].name.replace("_back", "") == leg.name.replace("_back", "")
+        if prev is not None and not same_board and self.race.legs[i - 1].kind != "finish":
+            while D > D_PRE_MIN and prev.along(e.c - D * e.n) < PREV_CLEAR_M:
+                D -= 0.05
+        return D
+
+    def waypoints(self, i, e, p, through=True):
+        """(ours) The waypoints still ahead of the drone for leg i, with their
+        unit tangents: the exit of the window just flown (until passed), the
+        pre-point, the centre and the exit. Through the window the tangent is the
+        normal, so the drone crosses square on. through=False: the pre-point only."""
+        leg = self.race.legs[i]
+        pts, tans = [], []
+        if self.prev_exit is not None:
+            x, nx = self.prev_exit
+            if np.dot(p - x, nx) < -0.05:
+                pts.append(x)
+                tans.append(nx)
+        D = self.pre_distance(i, e) if leg.kind != "finish" else 0.4
+        d_exit = D_EXIT.get(self._kind(leg), 0.35)
+        for d in (-D, 0.0, d_exit) if through else (-D,):
+            q = e.c + d * e.n
+            if leg.kind == "finish":
+                q[2] = float(np.clip(p[2], 0.5, 1.3))           # any height crosses the line
+            ahead = e.along(p) < d - 0.05
+            if d < 0.0 and not ahead:
+                # the pre-point only counts as reached when we are near it (or
+                # clearly beyond it): where the course zig-zags we can pass its
+                # depth while still well off to the side
+                ahead = np.linalg.norm(p - q) > 0.20 and e.along(p) < d + 0.15
+            if ahead:
+                pts.append(q)
+                tans.append(e.n.copy())
+        for q in pts:
+            q[2] = float(np.clip(q[2], Z_MIN, Z_MAX))
+        return pts, tans
+
+    def follow_leg(self, leg, e, state):
+        """(ours) One tick of flying the path through leg's window.
+        Returns the world velocity command."""
+        p = np.asarray(state.position_m, float)
+        locked = e.hits >= HITS_LOCK
+        a = e.along(p)
+        if a > -D_COMMIT and not e.frozen:
+            e.frozen = True                                     # committed: no more updates
+        pts, tans = self.waypoints(self.leg, e, p)
+        # speed cap: slower until the window is seen, and near every window
+        v_cap = V_CRUISE if locked else V_UNLOCKED
+        if GATE_ZONE[0] < a < GATE_ZONE[1]:
+            v_cap = min(v_cap, V_GATE)
+        stop = leg.kind == "unknown" and not leg.back           # stop behind it to turn round
+        corr = None
+        on_run_in = len(pts) <= 2 and (self.prev_exit is None or
+                                       np.dot(p - self.prev_exit[0], self.prev_exit[1]) >= -0.05)
+        if leg.kind != "finish" and on_run_in and a < 0.3:
+            # past the pre-point: pull straight onto the window's axis, and slow
+            # down while still off it (the run-in can be short where the course
+            # zig-zags, and pure pursuit cuts the inside of the bend before it)
+            lat = float(np.linalg.norm(e.lateral(p)))
+            if a < 0.0:
+                v_cap = min(v_cap, V_GATE * float(np.clip(1.0 - (lat - LAT_OK) / LAT_SLOW, 0.35, 1.0)))
+            corr = -K_LAT * e.lateral(p)
+            nc = float(np.linalg.norm(corr))
+            if nc > CORR_MAX:
+                corr *= CORR_MAX / nc
+        if not pts:
+            return self.brake(state)
+        path = build_path(p, self.shaper.v_prev, pts, tans)    # rebuilt every tick
+        return self.shaper.command(path, p, v_cap, float(state.t_s), stop_at_end=stop, v_extra=corr)
+
+    def yaw_command(self, yaw, yaw_des, t_s):
+        """(ours) Our P3 yaw controller, with the change of the yaw rate limited
+        to YAW_ACC_MAX per second so the camera turns smoothly."""
+        dt = 1.0 / 15.0 if self.t_prev is None else float(np.clip(t_s - self.t_prev, 1e-3, 0.2))
+        r = self.yawc.step(yaw, yaw_des)
+        r = float(np.clip(r, self.yaw_rate_prev - YAW_ACC_MAX * dt, self.yaw_rate_prev + YAW_ACC_MAX * dt))
+        r = float(np.clip(r, -YAW_RATE_MAX, YAW_RATE_MAX))
+        self.yaw_rate_prev = r
+        return r
+
+    def brake(self, state):
+        """(ours) Slow down at the acceleration limit, then hold the spot with
+        velocity_to (our P2b PID). Keeps the path follower's memory in step."""
+        p = np.asarray(state.position_m, float)
+        v = self.shaper.v_prev
+        dt = 1.0 / 15.0 if self.t_prev is None else float(np.clip(state.t_s - self.t_prev, 1e-3, 0.2))
+        sp = float(np.linalg.norm(v))
+        if sp > 0.08:
+            self.shaper.v_prev = v * max(sp - A_MAX * dt, 0.0) / sp
+            self.shaper.a_prev = np.zeros(3)
+            self.hold = p.copy()
+            return self.shaper.v_prev.copy()
+        if self.hold is None:
+            self.hold = p.copy()
+        out = self.velocity_to(self.hold, state)
+        self.shaper.v_prev = np.asarray(out, float)
+        self.shaper.a_prev = np.zeros(3)
+        return out
+
+    # -- the race --------------------------------------------------------------
+    def act(self, obs, state) -> Action:
+        if self.K is None:
+            h, w = obs.depth_m.shape
+            self.K = camera_matrix(w, h)
+
+        leg = self.next_leg
+        det = None
+        if leg is not None and leg.kind == "racing":
+            det = self.detect_window(obs.rgb, obs.depth_m, state)       # ours: + state
+        elif leg is not None and leg.kind == "unknown":
+            det = self.find_gap(obs.rgb, obs.depth_m, state)
+        seen = None if det is None else self.locate(det, obs.depth_m, state)
+
+        v_world, yaw_rate = np.zeros(3), 0.0
+        ######## TODO - THE RACE ########
+        # Fly self.race.legs in order. For each leg:
+        # search    look where the map says it is (leg.centre) until your
+        #           perception finds it -- on race day it will have moved
+        # align     face it, and move to a point in front of its opening
+        # approach  fly at the opening, keeping it centred
+        # through   commit: carry on until you are past it, then self.leg += 1
+        # turn      after the window (stage 2), stop and turn round: the run
+        #           back starts behind it, at window_back
+        # finish    the last leg (kind "finish"): fly across the line in front
+        #           of the start
+        # done      after the finish: hover
+        # Keep self.target on the leg you are flying to, and stop updating it
+        # once committed. Change self.mode when a step is done.
+        #
+        # ours: search, approach and through share one motion: follow the path
+        # through the window (follow_leg), never stopping. The mode only says how
+        # much we trust the estimate: search = not seen yet, approach = locked,
+        # through = frozen. align is folded into the path: its run-in is the
+        # straight, square-on part before the window. search stops and sweeps the
+        # yaw only if the window is still unseen at its pre-point.
+        p = np.asarray(state.position_m, float)
+        yaw, t = float(state.yaw_rad), float(state.t_s)
+        yaw_des = yaw                                           # hold the heading by default
+
+        if leg is None and self.mode != "done":
+            self.set_mode("done", state)
+
+        if leg is not None and self.mode in ("search", "approach", "through", "finish"):
+            e = self.estimate(self.leg)
+            self.target = e.c.copy()
+            locked = e.hits >= HITS_LOCK
+            a = e.along(p)
+
+            if not locked and -a < self.pre_distance(self.leg, e) + 0.05:
+                # still blind at the run-in: stop at the pre-point, sweep the yaw
+                if self.scan_t0 is None:
+                    self.scan_t0 = t
+                    self.log(state, "%s not seen yet: stopping to look" % leg.name)
+                pts, tans = self.waypoints(self.leg, e, p, through=False)
+                if pts:
+                    path = build_path(p, self.shaper.v_prev, pts[-1:], tans[-1:])
+                    v_world = self.shaper.command(path, p, V_UNLOCKED, t, stop_at_end=True)
+                else:
+                    v_world = self.brake(state)
+                yaw_des = heading(e.c - p) + 0.45 * math.sin(2 * math.pi * (t - self.scan_t0) / 3.0)
+                if t - self.scan_t0 > SCAN_S:
+                    self.log(state, "%s not found: flying on the prior" % leg.name)
+                    e.hits = HITS_LOCK                          # trust the prior from here on
+            else:
+                self.scan_t0 = None
+                v_world = self.follow_leg(leg, e, state)
+                if leg.kind == "finish":
+                    yaw_des = heading(leg.normal)
+                else:
+                    # look at a point past the window: towards it from afar,
+                    # square with it close in (keeps it in view all the way)
+                    yaw_des = heading(e.c + (LOOK_BEYOND if locked else 0.3) * e.n - p)
+                if leg.kind == "finish":
+                    self.set_mode("finish", state)
+                else:
+                    self.set_mode("through" if e.frozen else ("approach" if locked else "search"), state)
+
+                if a > 0.02:                                    # crossed the opening's plane
+                    d_exit = D_EXIT.get(self._kind(leg), 0.35)
+                    self.prev_exit = (e.c + d_exit * e.n, e.n.copy())
+                    self.log(state, "through %s at %.2f m/s (est. centre %s, %d detections)"
+                             % (leg.name, float(np.linalg.norm(self.shaper.v_prev)),
+                                np.round(e.c, 3), e.hits))
+                    self.leg += 1
+                    if leg.kind == "finish":
+                        self.set_mode("done", state)
+                    elif leg.kind == "unknown" and not leg.back:
+                        self.set_mode("turn", state)            # stage 2 done: turn round
+                    else:
+                        nxt = self.estimate(self.leg)
+                        self.set_mode("approach" if nxt.hits >= HITS_LOCK else "search", state)
+
+        elif self.mode == "turn":
+            # behind the unknown window: brake to the exit point, face the way
+            # back, and leave once slow and within TURN_EXIT_DEG (the rest of the
+            # turn happens on the way)
+            x, nx = self.prev_exit
+            path = build_path(p, self.shaper.v_prev, [x], [np.zeros(3)])
+            if path.length > 0.03:
+                v_world = self.shaper.command(path, p, V_GATE, t, stop_at_end=True)
+            else:
+                v_world = self.brake(state)
+            e2 = self.estimate(self.leg)                        # window_back
+            self.target = e2.c.copy()
+            yaw_des = heading(e2.n)
+            if abs(wrap_pi(yaw_des - yaw)) < math.radians(TURN_EXIT_DEG) and \
+                    np.linalg.norm(self.shaper.v_prev) < 0.3:
+                self.hold = None
+                self.prev_exit = None                           # reached: not a waypoint any more
+                self.set_mode("approach" if e2.hits >= HITS_LOCK else "search", state)
+
+        elif self.mode == "done":
+            v_world = self.brake(state)                         # stop, then hover where we are
+
+        yaw_rate = self.yaw_command(yaw, yaw_des, t)
+        self.t_prev = t
+        ######## END TODO ########
+
+        if self.fpv is not None:
+            self.fpv.add(obs.rgb, obs.depth_m,
+                         mask=None if det is None else det.get("mask"),
+                         points=None if det is None else det.get("corners"),
+                         mode=self.mode)
+        return Action("velocity", "body_flu", world_to_body(v_world, state.yaw_rad),
+                      yaw_rate_rad_s=float(yaw_rate))
+
+
+class HoverHere(Policy):
+    """Zero velocity, camera recorded. Fly it first each session to check the loop."""
+
+    name = "p5_hover"
+    sensor_fingerprint = None
+
+    def __init__(self):
+        self.fpv = FpvRecorder()
+
+    def act(self, obs, state) -> Action:
+        self.fpv.add(obs.rgb, obs.depth_m)
+        return Action("velocity", "body_flu", np.zeros(3))
