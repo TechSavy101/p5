@@ -1,0 +1,165 @@
+{
+  "_comment": "Window openings in scene metres (in this scene, Vicon metres), in the order they are flown, each along its normal. A racing window's name is its height: the bottom of the board is 0.25 m above the floor for gate_1, 0.55 m for gate_2 and 0.85 m for gate_3, and each opening is 0.47 x 0.47 m. 'window' is the unknown window, a 1.01 x 1.51 m panel with an irregular hole; its opening here is the largest rectangle that fits inside the hole. 'vicon' repeats each one as measured. This is the training map: your flight code may read it as a prior, but on race day the windows are moved. The race as scored, with the run back and the finish line, is course.json.",
+  "gates": [
+    {
+      "name": "gate_1",
+      "centre": [
+        0.72535,
+        -0.36375,
+        0.720530379
+      ],
+      "normal": [
+        0.876943485,
+        -0.480580231,
+        0.003572961
+      ],
+      "up": [
+        -0.002369982,
+        0.003109976,
+        0.999992356
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47,
+      "vicon": {
+        "centre": [
+          0.7253,
+          -0.3638,
+          0.7205
+        ],
+        "normal": [
+          0.876943,
+          -0.48058,
+          0.003573
+        ],
+        "heading_deg": -28.72,
+        "opening_centre_above_floor_m": 0.705,
+        "plate_bottom_above_floor_m": 0.25,
+        "opening_w_h_m": [
+          0.47,
+          0.47
+        ],
+        "kind": "gate plate, 0.47 m square hole"
+      }
+    },
+    {
+      "name": "gate_2",
+      "centre": [
+        1.8553,
+        0.31635,
+        1.021093057
+      ],
+      "normal": [
+        0.873914912,
+        0.486078608,
+        0.000559474
+      ],
+      "up": [
+        -0.002369982,
+        0.003109976,
+        0.999992356
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47,
+      "vicon": {
+        "centre": [
+          1.8553,
+          0.3164,
+          1.0211
+        ],
+        "normal": [
+          0.873915,
+          0.486079,
+          0.000559
+        ],
+        "heading_deg": 29.08,
+        "opening_centre_above_floor_m": 1.005,
+        "plate_bottom_above_floor_m": 0.55,
+        "opening_w_h_m": [
+          0.47,
+          0.47
+        ],
+        "kind": "gate plate, 0.47 m square hole"
+      }
+    },
+    {
+      "name": "gate_3",
+      "centre": [
+        3.0071,
+        -0.3776,
+        1.325981163
+      ],
+      "normal": [
+        0.864403675,
+        -0.502785478,
+        0.003612299
+      ],
+      "up": [
+        -0.002369982,
+        0.003109976,
+        0.999992356
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47,
+      "vicon": {
+        "centre": [
+          3.0071,
+          -0.3776,
+          1.326
+        ],
+        "normal": [
+          0.864404,
+          -0.502785,
+          0.003612
+        ],
+        "heading_deg": -30.18,
+        "opening_centre_above_floor_m": 1.305,
+        "plate_bottom_above_floor_m": 0.85,
+        "opening_w_h_m": [
+          0.47,
+          0.47
+        ],
+        "kind": "gate plate, 0.47 m square hole"
+      }
+    },
+    {
+      "name": "window",
+      "centre": [
+        4.6337,
+        -0.1272,
+        1.1741
+      ],
+      "normal": [
+        0.999994716,
+        0.002232291,
+        0.002363045
+      ],
+      "up": [
+        -0.002369982,
+        0.003109976,
+        0.999992356
+      ],
+      "width_m": 0.54,
+      "height_m": 0.35,
+      "vicon": {
+        "centre": [
+          4.6337,
+          -0.1272,
+          1.1741
+        ],
+        "normal": [
+          0.999995,
+          0.002232,
+          0.002363
+        ],
+        "heading_deg": 0.13,
+        "opening_centre_above_floor_m": 1.15,
+        "plate_bottom_above_floor_m": 0.25,
+        "opening_w_h_m": [
+          0.54,
+          0.35
+        ],
+        "kind": "hand-cut hole, 0.2833 m2; this is its largest inscribed rectangle"
+      }
+    }
+  ]
+}

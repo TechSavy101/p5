@@ -1,0 +1,33 @@
+{
+  "name": "a5_train",
+  "_comment": "The A5 training course, the map for the final race: the three racing windows on stands in the net, flown gate_1, gate_2, gate_3 along +x as they climb, then 1.65 m of open floor to the unknown window, a panel with an irregular hole and a few smaller decoy holes. A Polycam LiDAR capture trained with splatfacto, registered to the Vicon frame from six floor markers at 23 mm RMS, and stored in that frame: scene metres are Vicon metres, z up from the floor.",
+  "files": {
+    "splat": "a5_train_cleaned_splat.splat",
+    "esdf": "a5_train_esdf.npy",
+    "contract": "policy_contract.json",
+    "gates": "gates.json",
+    "task": "task.json",
+    "pointcloud": "a5_train_flight_pc.ply",
+    "dataparser_transforms": "dataparser_transforms.json",
+    "vicon_transform": "vicon_transform.json",
+    "anchors": "anchors.json"
+  },
+  "checksums": {
+    "splat": "767ec8310884f1d7b08e1fca3e8a033f8b523483ed65bcf74abe72eb614752a8"
+  },
+  "contract_fingerprint": "87ff6587c836",
+  "_render_worker_args": [
+    "--backend",
+    "cleaned-splat",
+    "--splat",
+    "a5_train_cleaned_splat.splat",
+    "--splat-config",
+    "nerfstudio_config.yml",
+    "--transforms-json",
+    "capture_transforms.json",
+    "--scale-to-metres",
+    "4.212967",
+    "--empty-depth-raw-m",
+    "4.0"
+  ]
+}
