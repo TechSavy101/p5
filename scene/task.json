@@ -1,0 +1,35 @@
+{
+  "_comment": "Take off at 'start' (Vicon metres, facing +x: start_yaw_deg 0), fly the windows in the order of 'course', then fly the run back to the finish line in front of the start (course.json). 'goal' is 0.5 m past the unknown window, where the run back begins. 'scene_frame' is the same start in scene metres.",
+  "frame": "vicon_metres",
+  "course": [
+    "gate_1",
+    "gate_2",
+    "gate_3",
+    "window"
+  ],
+  "pairs": [
+    {
+      "name": "train_1",
+      "start": [
+        0.0,
+        0.0,
+        0.7
+      ],
+      "goal": [
+        5.134,
+        -0.126,
+        1.175
+      ],
+      "start_yaw_deg": 0.0
+    }
+  ],
+  "scene_frame": {
+    "_comment": "the start in scene metres, from vicon_transform.json",
+    "start_position_m": [
+      0.0,
+      0.0,
+      0.7
+    ],
+    "start_yaw_rad": 0.0
+  }
+}

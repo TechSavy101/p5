@@ -1,0 +1,37 @@
+{
+  "_comment": "The six floor anchors in VICON metres as read when this scene was registered, the frame vicon_transform.json is fitted in. This is NOT the frame a3_test was registered in: the two are a rigid 1.092 deg apart, up to 100.3 mm at these same six untouched points. Within a session the frame is stable - the a5_test bag 81 minutes later reads 0.0355 deg and 1.5 mm away - so record them once at the start of a flight session and compare with splat_hitl.anchors.drift. A1 is not a teal card like the others: it is black L tape with a marker ball at its corner, and the registration detects it as a bright blob, not as a card.",
+  "anchors": {
+    "A1": [
+      0.0029,
+      0.0069,
+      0.0167
+    ],
+    "A2": [
+      -0.3827,
+      1.4418,
+      0.0058
+    ],
+    "A3": [
+      2.6288,
+      1.4405,
+      0.0144
+    ],
+    "A4": [
+      5.2386,
+      1.3572,
+      0.0205
+    ],
+    "A5": [
+      5.2205,
+      -1.4442,
+      0.0323
+    ],
+    "A6": [
+      2.6151,
+      -1.3685,
+      0.0183
+    ]
+  },
+  "recorded": "2026-09-23T17:21Z",
+  "source": "scene_layouts/a5_train, /vicon/room_anchors/room_anchors"
+}

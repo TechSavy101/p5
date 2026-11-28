@@ -1,0 +1,215 @@
+{
+  "_comment": "The race as it is scored, in scene metres (our scenes are stored in Vicon metres), in the order it is flown. A window counts when the drone's centre crosses its opening in the direction of its normal, and only the next one in this list can count. Stage 1: the racing windows. Stage 2: the unknown window; its opening here is the largest rectangle that fits inside the hole. Stage 3: the run back, the same windows in reverse, each _back entry flipped, then the finish line 0.25 m in front of the start, 1.5 m wide. Written by tools/make_course.py from gates.json and task.json.",
+  "scene": "a5_train",
+  "stages": {
+    "1": "racing windows",
+    "2": "unknown window",
+    "3": "run back"
+  },
+  "points": {
+    "takeoff": 10,
+    "1": 30,
+    "2": 25,
+    "3": 35
+  },
+  "gates": [
+    {
+      "name": "gate_1",
+      "stage": 1,
+      "kind": "racing",
+      "centre": [
+        0.72535,
+        -0.36375,
+        0.72053
+      ],
+      "normal": [
+        0.876943,
+        -0.48058,
+        0.003573
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47
+    },
+    {
+      "name": "gate_2",
+      "stage": 1,
+      "kind": "racing",
+      "centre": [
+        1.8553,
+        0.31635,
+        1.021093
+      ],
+      "normal": [
+        0.873915,
+        0.486079,
+        0.000559
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47
+    },
+    {
+      "name": "gate_3",
+      "stage": 1,
+      "kind": "racing",
+      "centre": [
+        3.0071,
+        -0.3776,
+        1.325981
+      ],
+      "normal": [
+        0.864404,
+        -0.502785,
+        0.003612
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47
+    },
+    {
+      "name": "window",
+      "stage": 2,
+      "kind": "unknown",
+      "centre": [
+        4.6337,
+        -0.1272,
+        1.1741
+      ],
+      "normal": [
+        0.999995,
+        0.002232,
+        0.002363
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.54,
+      "height_m": 0.35
+    },
+    {
+      "name": "window_back",
+      "stage": 3,
+      "kind": "unknown",
+      "centre": [
+        4.6337,
+        -0.1272,
+        1.1741
+      ],
+      "normal": [
+        -0.999995,
+        -0.002232,
+        -0.002363
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.54,
+      "height_m": 0.35
+    },
+    {
+      "name": "gate_3_back",
+      "stage": 3,
+      "kind": "racing",
+      "centre": [
+        3.0071,
+        -0.3776,
+        1.325981
+      ],
+      "normal": [
+        -0.864404,
+        0.502785,
+        -0.003612
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47
+    },
+    {
+      "name": "gate_2_back",
+      "stage": 3,
+      "kind": "racing",
+      "centre": [
+        1.8553,
+        0.31635,
+        1.021093
+      ],
+      "normal": [
+        -0.873915,
+        -0.486079,
+        -0.000559
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47
+    },
+    {
+      "name": "gate_1_back",
+      "stage": 3,
+      "kind": "racing",
+      "centre": [
+        0.72535,
+        -0.36375,
+        0.72053
+      ],
+      "normal": [
+        -0.876943,
+        0.48058,
+        -0.003573
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 0.47,
+      "height_m": 0.47
+    },
+    {
+      "name": "finish",
+      "stage": 3,
+      "kind": "finish",
+      "centre": [
+        0.25,
+        0.0,
+        0.95
+      ],
+      "normal": [
+        -1.0,
+        -0.0,
+        -0.0
+      ],
+      "up": [
+        -0.00237,
+        0.00311,
+        0.999992
+      ],
+      "width_m": 1.5,
+      "height_m": 1.7
+    }
+  ]
+}
