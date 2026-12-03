@@ -1,0 +1,30 @@
+{
+  "_comment": "Vicon metres -> splat file units: p_splat = scale * (R @ p_vicon) + t. This scene is stored in the Vicon frame, so R is the identity and t is zero; metres_per_unit converts splat units to metres.",
+  "R": [
+    [
+      1.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      1.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "t": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "scale": 0.23736242289062956,
+  "metres_per_unit": 4.212966769642279,
+  "rms_residual_units": 0.0056484533569481,
+  "rms_residual_m": 0.022914973543169105,
+  "n_points": 6
+}
