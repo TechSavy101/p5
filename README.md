@@ -8,9 +8,9 @@ Group 3's P5 in the course's public repo). No learning, so there are no weights
 and no training code.
 
 In our simulator runs (CPU renders of the training splat, the official
-collision map, a 0.25 s velocity-lag model of the drone) it scores 100/100 in
-about 22 s, never closer than 19 cm to an obstacle, also with every window
-moved by up to 0.4 m and 25°.
+collision map, the drone's geofence, a 0.25 s velocity-lag model of the drone)
+it scores 100/100 in about 22 s, also with every window moved by up to 0.4 m
+and 25°.
 
 ## Submission tree
 
@@ -178,7 +178,7 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   pulled in to as little as 0.40 m so that it stays 0.30 m past the board just
   flown through (the course zig-zags).
 * **Speed.** Pure pursuit on the path (the command points at a point 0.2–0.55 m
-  ahead along it), at min(cruise 1.2 m/s, 0.9 m/s near a window, 0.4 m/s
+  ahead along it), at min(cruise 1.0 m/s, 0.9 m/s near a window, 0.4 m/s
   while the next window has not been seen, the bend limit √(a_lat/κ) with
   a_lat = 1.3 m/s², and braking limits so every bend and stop ahead can still
   be made). An S-curve profile: the acceleration chases the speed error, is
@@ -189,6 +189,15 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   little as 35%) while it is more than 4 cm off it, so it crosses centred.
 * **Yaw.** Looks at a point 1 m beyond the next window: towards the window
   from afar, square with it close in. Within the runtime's cap (1.5 rad/s).
+* **Flight box.** The drone's own geofence lands it if it leaves
+  x −0.50…5.25 m, y −1.20…1.20 m, z 0…1.80 m (Vicon frame). Every waypoint is
+  kept 0.30 m inside that box (behind the unknown window the stop point moves
+  from 0.60 m to about 0.32 m past it), and a fence on every command cuts the
+  speed towards any face in proportion to the distance left, stopping the
+  drone 0.12 m inside it. The height target the runtime builds from our
+  vertical speed is kept between 0.22 and 1.68 m. In tests with a drone up to
+  0.6 s slower to respond than commanded, and the unknown window 0.30 m
+  further back, it never came closer than 9 cm to the box.
 * **search fallback.** If a window is still not seen at its pre-point, the
   drone stops there and sweeps the yaw for up to 6 s, then flies on the prior.
 * **turn.** Behind the unknown window it brakes 0.6 m past it, turns round,
