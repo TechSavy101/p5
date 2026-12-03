@@ -50,6 +50,9 @@ re-exports it, so both names fly the same class):
                every tick, followed by pure pursuit with a speed profile
                (cruise / bend / braking limits, acceleration and jerk caps).
                Spline + speed-profile idea from Group 3's P5 (course repo).
+  flight box   The drone's geofence (x -0.50..5.25, y -1.20..1.20, z 0..1.80 m)
+               lands it if it leaves. Waypoints are kept 0.30 m inside it, and
+               fence() cuts every command's speed towards a face it is close to.
   modes        search (window not yet seen; stop and sweep the yaw if still
                blind at its pre-point) -> approach (seen) -> through (frozen,
                committed) -> next leg; turn behind the unknown window; finish;
@@ -85,7 +88,8 @@ FOV_X_DEG = 60.656255852364644         # fixed: the drone camera's field of view
 # speeds. P5_SPEED_SCALE=0.5 halves every speed: fly the real drone slowly
 # first, then raise it as the runs stay clean (the race page, section 7.2, tip 10)
 SPEED = float(os.environ.get("P5_SPEED_SCALE", "1.0"))
-V_CRUISE = 1.20 * SPEED                 # m/s between windows, window located
+V_CRUISE = 1.00 * SPEED                 # m/s between windows, window located (the
+                                        # stack's envelope: 1.0 m/s horizontal, as in our P3)
 V_GATE = 0.90 * SPEED                   # m/s from 0.8 m before a window to just past it
 V_UNLOCKED = 0.40 * SPEED               # m/s while the next window has not been seen yet
 A_MAX = 1.5 * max(SPEED, 0.5)           # m/s^2, how fast the commanded velocity may change
@@ -104,11 +108,27 @@ D_PRE = {"racing": 0.55, "unknown": 0.70, "unknown_back": 0.45}   # straight run
 D_PRE_MIN = 0.40                        # the run-in is never shorter than this
 PREV_CLEAR_M = 0.30                     # a pre-point lies this far past the board just flown
 D_COMMIT = 0.30                         # estimate frozen this far before the opening
-D_EXIT = {"racing": 0.35, "unknown": 0.60, "unknown_back": 0.35, "finish": 0.5}  # exit point, m
+D_EXIT = {"racing": 0.35, "unknown": 0.60, "unknown_back": 0.35, "finish": 0.30}  # exit point, m
+                                        # (shortened where the flight box needs it: exit_distance())
 GATE_ZONE = (-0.80, 0.30)               # along-normal span where speed is capped at V_GATE
 LOOK_BEYOND = 1.0                       # yaw at a point this far past the window: at it from
                                         # afar, square with it close in
 Z_MIN, Z_MAX = 0.25, 1.70               # waypoint heights are kept inside the net
+# the flight box: where the drone may be (Vicon metres = scene metres), the same box
+# as our P3 policy. Leaving it ends the run, so every waypoint is kept BOX_MARGIN_M
+# inside it, and near a face the velocity towards that face is cut (fence()).
+BOX_MIN = np.array([-0.50, -1.20, 0.10])
+BOX_MAX = np.array([5.25, 1.20, 1.80])
+BOX_MARGIN_M = 0.30                     # waypoints stay this far inside the box
+FENCE_MARGIN_M = 0.12                   # the fence stops the drone this far inside the box
+K_FENCE = 2.0                           # 1/s: allowed speed towards a face = K_FENCE x distance left
+# The runtime turns our vz into a height target by adding it up tick by tick
+# (z_distance). It must stay inside the box too, even when the drone itself
+# cannot follow it (e.g. while the drone's safety system is landing it).
+Z_TARGET_MIN = BOX_MIN[2] + FENCE_MARGIN_M
+Z_TARGET_MAX = BOX_MAX[2] - FENCE_MARGIN_M
+D_EXIT_MIN = 0.20                       # an exit point is never closer than this past a window
+D_PRE_BOX_MIN = 0.25                    # a run-in shortened by the box is never shorter than this
 # estimate fusion
 HITS_LOCK = 2                           # detections before the estimate is trusted ("locked")
 NO_DETECT_RANGE = 0.45                  # closer than this the hole is clipped: stop detecting
@@ -179,6 +199,26 @@ def horiz_unit(n):
     n = np.asarray(n, float).copy()
     n[2] = 0.0
     return n / max(np.linalg.norm(n), 1e-9)
+
+
+def in_box(p, margin=BOX_MARGIN_M):
+    """(ours) Is world point p inside the flight box, `margin` metres in from every face?"""
+    p = np.asarray(p, float)
+    return bool(np.all(p >= BOX_MIN + margin) and np.all(p <= BOX_MAX - margin))
+
+
+def clamp_box(p, margin=BOX_MARGIN_M):
+    """(ours) The nearest point to p inside the flight box, `margin` metres in."""
+    return np.clip(np.asarray(p, float), BOX_MIN + margin, BOX_MAX - margin)
+
+
+def fit_along(c, n, d, d_min, margin=BOX_MARGIN_M):
+    """(ours) Shorten a distance d along direction n from point c (in 5 cm steps,
+    never below d_min) until c + d n is inside the flight box. Used for exit
+    points and run-ins near the box's ends, e.g. behind the unknown window."""
+    while d > d_min and not in_box(np.asarray(c, float) + d * np.asarray(n, float), margin):
+        d -= 0.05
+    return max(d, d_min)
 
 
 # --------------------------------------------------------------------------- #
@@ -263,6 +303,7 @@ class FinalRacer(Policy):
         self.scan_t0 = None         # when the yaw sweep (search fallback) started
         self.yaw_rate_prev = 0.0    # last yaw-rate command, for the yaw-acceleration limit
         self.t_prev = None          # time of the last act() call
+        self.z_target = None        # our copy of the runtime's height target (see fence())
         self.shaper = SpeedShaper(a_max=A_MAX, a_lat=A_LAT, vz_max=VZ_MAX, j_max=J_MAX)
         self.hold_ctrl.reset()
 
@@ -468,6 +509,12 @@ class FinalRacer(Policy):
                 D -= 0.05
         return D
 
+    def exit_distance(self, leg, e):
+        """(ours) How far past leg's opening the exit point is: D_EXIT, shortened
+        until the exit point lies inside the flight box. Behind the unknown window
+        this is where the drone stops and turns round, so it matters most there."""
+        return fit_along(e.c, e.n, D_EXIT.get(self._kind(leg), 0.35), D_EXIT_MIN)
+
     def waypoints(self, i, e, p, through=True):
         """(ours) The waypoints still ahead of the drone for leg i, with their
         unit tangents: the exit of the window just flown (until passed), the
@@ -481,9 +528,12 @@ class FinalRacer(Policy):
                 pts.append(x)
                 tans.append(nx)
         D = self.pre_distance(i, e) if leg.kind != "finish" else 0.4
-        d_exit = D_EXIT.get(self._kind(leg), 0.35)
+        D = fit_along(e.c, -e.n, D, D_PRE_BOX_MIN)              # the run-in starts inside the box
+        d_exit = self.exit_distance(leg, e)
         for d in (-D, 0.0, d_exit) if through else (-D,):
             q = e.c + d * e.n
+            if d != 0.0:
+                q = clamp_box(q)                                # pre-point and exit inside the box
             if leg.kind == "finish":
                 q[2] = float(np.clip(p[2], 0.5, 1.3))           # any height crosses the line
             ahead = e.along(p) < d - 0.05
@@ -512,7 +562,9 @@ class FinalRacer(Policy):
         v_cap = V_CRUISE if locked else V_UNLOCKED
         if GATE_ZONE[0] < a < GATE_ZONE[1]:
             v_cap = min(v_cap, V_GATE)
-        stop = leg.kind == "unknown" and not leg.back           # stop behind it to turn round
+        # stop at the end of the path: behind the unknown window (to turn round) and
+        # after the finish line (to hover); both lie near an end of the flight box
+        stop = (leg.kind == "unknown" and not leg.back) or leg.kind == "finish"
         corr = None
         on_run_in = len(pts) <= 2 and (self.prev_exit is None or
                                        np.dot(p - self.prev_exit[0], self.prev_exit[1]) >= -0.05)
@@ -560,6 +612,32 @@ class FinalRacer(Policy):
         self.shaper.v_prev = np.asarray(out, float)
         self.shaper.a_prev = np.zeros(3)
         return out
+
+    def fence(self, v_world, state):
+        """(ours) The flight-box fence, applied to every velocity command.
+
+        Towards each face of the box the speed may be at most K_FENCE times the
+        distance left to a line FENCE_MARGIN_M inside that face (and nothing at
+        all past it), so the drone slows smoothly to a stop before the face
+        whatever the path asked for. Away from a face nothing changes. The path
+        follower is told, so its next command starts from the fenced one."""
+        p = np.asarray(state.position_m, float)
+        v = np.asarray(v_world, float).copy()
+        room_hi = (BOX_MAX - FENCE_MARGIN_M) - p                # distance left to each upper face
+        room_lo = p - (BOX_MIN + FENCE_MARGIN_M)                # ... and to each lower face
+        v = np.minimum(v, K_FENCE * np.maximum(room_hi, 0.0))
+        v = np.maximum(v, -K_FENCE * np.maximum(room_lo, 0.0))
+        # the height target the runtime builds from our vz: started at the height
+        # the drone hovers at when we take over, never let past the box's floor or
+        # ceiling ("clamped: altitude" in the runtime's log otherwise)
+        dt = 1.0 / 15.0 if self.t_prev is None else float(np.clip(state.t_s - self.t_prev, 1e-3, 0.2))
+        if self.z_target is None:
+            self.z_target = float(p[2])
+        v[2] = float(np.clip(v[2], (Z_TARGET_MIN - self.z_target) / dt, (Z_TARGET_MAX - self.z_target) / dt))
+        self.z_target += v[2] * dt
+        if not np.allclose(v, v_world):
+            self.shaper.v_prev = v.copy()
+        return v
 
     # -- the race --------------------------------------------------------------
     def act(self, obs, state) -> Action:
@@ -640,8 +718,7 @@ class FinalRacer(Policy):
                     self.set_mode("through" if e.frozen else ("approach" if locked else "search"), state)
 
                 if a > 0.02:                                    # crossed the opening's plane
-                    d_exit = D_EXIT.get(self._kind(leg), 0.35)
-                    self.prev_exit = (e.c + d_exit * e.n, e.n.copy())
+                    self.prev_exit = (clamp_box(e.c + self.exit_distance(leg, e) * e.n), e.n.copy())
                     self.log(state, "through %s at %.2f m/s (est. centre %s, %d detections)"
                              % (leg.name, float(np.linalg.norm(self.shaper.v_prev)),
                                 np.round(e.c, 3), e.hits))
@@ -676,6 +753,7 @@ class FinalRacer(Policy):
         elif self.mode == "done":
             v_world = self.brake(state)                         # stop, then hover where we are
 
+        v_world = self.fence(v_world, state)                    # never out of the flight box
         yaw_rate = self.yaw_command(yaw, yaw_des, t)
         self.t_prev = t
         ######## END TODO ########
