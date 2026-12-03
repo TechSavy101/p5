@@ -1,4 +1,4 @@
-# P5: The Final Race (Group N)
+# P5: The Final Race (Group 3)
 
 A classical stack built from our Projects 2b–4: the training map as a prior, a
 depth-based opening detector (our P4 gap finder, now fed the metric depth P5
@@ -9,13 +9,15 @@ and no training code.
 
 In our simulator runs (CPU renders of the training splat, the official
 collision map, the drone's geofence, a 0.25 s velocity-lag model of the drone)
-it scores 100/100 in about 22 s, also with every window moved by up to 0.4 m
-and 25°.
+it scores 100/100 in 12.5 s with the drone following commands exactly (as the
+course's Wrapper sim does), 15.7 s with a 0.25 s response lag, also with every
+window moved by up to 0.4 m and 25°. On the real drone, start with
+`P5_SPEED_SCALE=0.6` and step up.
 
 ## Submission tree
 
 ```
-p5_GroupN/
+p5_Group3/
 ├── Code/
 │   ├── Wrapper.py            the file to run: the starter's, default --policy set to policy:FinalRacer
 │   ├── policy.py             FinalRacer: the starter's policy_template.py with the TODOs filled
@@ -43,7 +45,7 @@ Keep the starter pack next to this folder, named `p5_starter`:
 ```
 ~/rbe595/
 ├── p5_starter/        the starter pack (scene/, tools/, p5_contract.json)
-└── p5_GroupN/         this folder
+└── p5_Group3/         this folder
 ```
 
 (Or point to it from anywhere: `--pack PATH` or `export P5_PACK=PATH`.)
@@ -96,7 +98,7 @@ The camera resolution is the contract's (`tools/make_contract.py`, default
 ## Check perception alone
 
 ```bash
-cd ../p5_starter && python3 tools/render_views.py --cpu --out ../p5_GroupN/views && cd -
+cd ../p5_starter && python3 tools/render_views.py --cpu --out ../p5_Group3/views && cd -
 python3 Code/check_perception.py --views views
 ```
 
@@ -178,17 +180,26 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   pulled in to as little as 0.40 m so that it stays 0.30 m past the board just
   flown through (the course zig-zags).
 * **Speed.** Pure pursuit on the path (the command points at a point 0.2–0.55 m
-  ahead along it), at min(cruise 1.0 m/s, 0.9 m/s near a window, 0.4 m/s
+  ahead along it), at min(cruise 1.5 m/s, also near a window, 0.8 m/s
   while the next window has not been seen, the bend limit √(a_lat/κ) with
-  a_lat = 1.3 m/s², and braking limits so every bend and stop ahead can still
-  be made). An S-curve profile: the acceleration chases the speed error, is
-  capped at 1.5 m/s², and may itself change by at most 8 m/s³ (jerk limit).
+  a_lat = 3 m/s², and braking limits so every bend and stop ahead can still
+  be made), never above the runtime's 1.5 m/s envelope (commands are capped
+  at 1.45 m/s). An S-curve profile: the acceleration chases the speed error, is
+  capped at 3 m/s², and may itself change by at most 20 m/s³ (jerk limit).
+* **Board guard.** Near a window, if the drone is outside the opening's tube
+  (opening radius from the detections minus 0.10 m drone radius), its speed
+  towards the board falls to zero 0.15 m before the board's plane; just past a
+  board it is pushed to 0.30 m clear before it may turn back across it. This
+  is what lets the drone fly fast at the windows.
   Yaw acceleration is capped at 5 rad/s².
 * **Run-in.** Once past the pre-point, a cross-track term (1.2 /s, capped at
   0.3 m/s) pulls the drone onto the window's axis, and the speed drops (to as
   little as 35%) while it is more than 4 cm off it, so it crosses centred.
 * **Yaw.** Looks at a point 1 m beyond the next window: towards the window
-  from afar, square with it close in. Within the runtime's cap (1.5 rad/s).
+  from afar, square with it close in. Once the current window's estimate is
+  frozen, it already turns towards the next one. The about-turn after the
+  unknown window ends as soon as the drone has slowed (the run back uses the
+  windows measured on the way out). Within the runtime's cap (1.5 rad/s).
 * **Flight box.** The drone's own geofence lands it if it leaves
   x −0.50…5.25 m, y −1.20…1.20 m, z 0…1.80 m (Vicon frame). Every waypoint is
   kept 0.30 m inside that box (behind the unknown window the stop point moves
