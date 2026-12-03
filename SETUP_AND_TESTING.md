@@ -9,7 +9,7 @@ extra is required.
 ~/rbe595/
 ├── splat_hitl/        git clone -b dev https://github.com/pearwpi/splat_hitl.git
 ├── p5_starter/        the starter zip (YourDirectoryID_p5), RENAMED to p5_starter
-└── p5_GroupN/         this zip's p5_GroupN folder (put your group number in the name)
+└── p5_Group3/         our group's folder (Group 3)
 ```
 
 The code finds the starter pack at `../../p5_starter` from `Code/`. If you keep
@@ -28,7 +28,7 @@ pip install matplotlib                 # run.png
 pip install opencv-python-headless     # optional: perception is faster with it (numpy-only also works)
 cd p5_starter
 python3 tools/make_contract.py         # writes p5_contract.json, 320 x 213
-python3 tools/check_setup.py --code ../p5_GroupN/Code
+python3 tools/check_setup.py --code ../p5_Group3/Code
 ```
 
 `check_setup.py` should end with "9. your policy runs one frame ... ok".
@@ -45,10 +45,10 @@ python3 tools/check_setup.py --code ../p5_GroupN/Code
 
 ## 4. Test ladder (cheapest first)
 
-| step | command (from `~/rbe595/p5_GroupN`) | time | what to look for |
+| step | command (from `~/rbe595/p5_Group3`) | time | what to look for |
 |---|---|---|---|
 | a | `python3 ../p5_starter/tools/check_setup.py --pack ../p5_starter --code Code` | seconds | all 9 steps ok |
-| b | `cd ../p5_starter && python3 tools/render_views.py --cpu --out ../p5_GroupN/views && cd -` then `python3 Code/check_perception.py --views views` | ~1 min | every view found, errors ≲ 5 cm; look at `views/check_*.png` |
+| b | `cd ../p5_starter && python3 tools/render_views.py --cpu --out ../p5_Group3/views && cd -` then `python3 Code/check_perception.py --views views` | ~1 min | every view found, errors ≲ 5 cm; look at `views/check_*.png` |
 | c | quick CPU race at low resolution: `python3 ../p5_starter/tools/make_contract.py --width 160 --out ../p5_starter/p5_contract_160.json` once, then `python3 Code/Wrapper.py --cpu --contract ../p5_starter/p5_contract_160.json` | 20–60 min on a laptop | `points : 100 / 100`, no `collision` |
 | d | same with moved windows: `P5_MAP_JITTER="0.3,20,1" python3 Code/Wrapper.py --cpu --contract ../p5_starter/p5_contract_160.json` (try a few seeds) | same | still 100, no collision |
 | e | full resolution on a GPU: Turing (`--worker-python $(which python)`, see install.md) or the lab PC (`--worker-port 7790`) | ~1 min | 100 points; `your policy : ... ms worst` well under 66 ms minus rendering |
@@ -85,6 +85,6 @@ the 160 one is only to make CPU runs bearable.
   perception (the 7 steps in README), estimate fusion and priors, state
   machine, control, simulation results (points, time, the moved-window runs),
   real-flight results and problems. No RL, so no system-ID section is needed.
-* Fill in the group number: folder and zip `p5_GroupN` → e.g. `p5_Group3`.
-* Zip only `p5_GroupN/` (Code, README.md, Report.pdf, the two videos).
+* Folder and zip are named `p5_Group3` (our group number is 3).
+* Zip only `p5_Group3/` (Code, README.md, Report.pdf, the two videos).
   Do not include the starter, the scene, `views/`, `fpv/`, `run.json`.
