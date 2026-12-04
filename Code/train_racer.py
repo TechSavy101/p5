@@ -98,7 +98,7 @@ class PPOConfig:
     splat_backend: str = "auto"
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
-    random_start_prob: float = 0.8  # ... this often; the rest start at the layout's start
+    random_start_prob: float = 0.0   # ... this often; the rest start at the layout's start (0: always the start)
 
 
 class RunningMeanStd:
@@ -293,7 +293,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                                                     # crash, gates, reward terms (len(REWARD_TERMS),))
     log_path = os.path.join(run_dir, "progress.csv")
     header = (["update", "steps", "fps", "episodes", "return", "points", "complete_pct",
-               "crash_pct", "finish_time_s", "gates_mean", "gates_max", "pg", "vf", "kl", "clipfrac", "std"]
+               "crash_pct", "stall_pct", "finish_time_s", "gates_mean", "gates_max", "pg", "vf", "kl", "clipfrac", "std"]
               + ["r_%s" % k for k in REWARD_TERMS])
     new_log = not os.path.exists(log_path) or not resume
     if not new_log:
@@ -333,7 +333,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                     recent.append((ep_ret[w], info["points"][w] - info["start_points"][w], info["time_s"][w],
                                    bool(info["complete"][w]), bool(info["crashed"][w]),
                                    int(info["gates"][w] - info["start_gate"][w]),
-                                   info["reward_terms"][w].copy()))
+                                   info["reward_terms"][w].copy(), bool(info["stalled"][w])))
                     ep_ret[w] = 0.0
                     n_ep += 1
                 obs = obs2
@@ -348,6 +348,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             P = np.array([e[1] for e in recent]) if recent else np.zeros(1)
             comp = np.array([e[3] for e in recent]) if recent else np.zeros(1)
             crash = np.array([e[4] for e in recent]) if recent else np.zeros(1)
+            stall = np.array([e[7] for e in recent]) if recent else np.zeros(1)
             ft = np.array([e[2] for e in recent if e[3]])
             gates = np.array([e[5] for e in recent]) if recent else np.zeros(1)   # legs passed, every episode
             # each reward term's mean per finished episode: they add up to `return`
@@ -356,13 +357,13 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             std = float(np.exp(np.asarray(agent.params["params"]["log_std"])).mean())
             row = [update, done_steps, round(fps, 1), n_ep, round(R.mean(), 2), round(P.mean(), 2),
                    round(100 * comp.mean(), 1), round(100 * crash.mean(), 1),
-                   round(ft.mean(), 2) if len(ft) else "", round(gates.mean(), 2), int(gates.max()), round(stats["pg"], 4), round(stats["vf"], 3),
+                   round(100 * stall.mean(), 1), round(ft.mean(), 2) if len(ft) else "", round(gates.mean(), 2), int(gates.max()), round(stats["pg"], 4), round(stats["vf"], 3),
                    round(stats["kl"], 4), round(stats["clipfrac"], 3), round(std, 3)] +                 [round(float(x), 2) for x in terms]
             writer.writerow(row)
             fh.flush()
             print("upd %4d  steps %8d  %5.0f fps | return %7.1f  points %5.1f  complete %5.1f%%  "
-                  "crash %5.1f%%  finish %s | kl %.4f std %.2f | gates %.2f (max %d)"
-                  % (update, done_steps, fps, R.mean(), P.mean(), 100 * comp.mean(), 100 * crash.mean(),
+                  "crash %5.1f%%  stall %5.1f%%  finish %s | kl %.4f std %.2f | gates %.2f (max %d)"
+                  % (update, done_steps, fps, R.mean(), P.mean(), 100 * comp.mean(), 100 * crash.mean(), 100 * stall.mean(),
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
             agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
@@ -451,7 +452,7 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
         cfg.images = images
     if splat_backend:
         cfg.splat_backend = splat_backend
-    env = make_env(cfg, PerturbConfig(), RewardConfig())
+    env = make_env(cfg, PerturbConfig(), RewardConfig(stall_s=0.0))   # the real race: no stall stop
     print("images: %s" % (env.splat.describe() if env.splat is not None else "mjx"))
     obs = env.reset()
     over = np.zeros(worlds, bool)
@@ -575,6 +576,13 @@ def main(argv=None):
     ap.add_argument("--detect_cap", type=int, default=10, help="Detections paid per leg.")
     ap.add_argument("--slow_speed", type=float, default=0.3,
                     help="Measured speed (m/s) under which the slow penalty applies (0: off).")
+    ap.add_argument("--stall_s", type=float, default=RewardConfig.stall_s,
+                    help="End an episode after this many seconds without getting --stall_min_m "
+                         "closer to the next opening than its best so far (0: off; eval never stalls).")
+    ap.add_argument("--stall_min_m", type=float, default=RewardConfig.stall_min_m,
+                    help="Metres closer than its best that count as progress for --stall_s.")
+    ap.add_argument("--stall_penalty", type=float, default=RewardConfig.stall_penalty,
+                    help="Paid when a stall ends the episode.")
     a = ap.parse_args(argv)
     images = "splat" if a.splat else ("mjx" if a.mjx else None)
     if a.eval:
@@ -599,7 +607,9 @@ def main(argv=None):
                                      close_call_penalty=a.close_call_penalty,
                                      close_call_padding_m=a.close_call_padding,
                                      slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
-                                     detect_bonus=a.detect_bonus, detect_cap=a.detect_cap), run_dir, resume=a.resume)
+                                     detect_bonus=a.detect_bonus, detect_cap=a.detect_cap,
+                                     stall_s=a.stall_s, stall_min_m=a.stall_min_m,
+                                     stall_penalty=a.stall_penalty), run_dir, resume=a.resume)
     return 0
 
 

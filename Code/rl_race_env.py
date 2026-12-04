@@ -102,6 +102,11 @@ train_racer.py logs per finished episode.
                 that perception accepts (FinalRacer.locate()), at most
                 detect_cap per leg: it pays for pointing the camera at the
                 next window, not for hovering in front of one.
+    stall       the episode ends (as a failure, not a time-out) when the drone
+                has gone stall_s without getting stall_min_m closer to the next
+                opening than its best so far; passing a window starts afresh.
+                stall_penalty is paid then (0 by default: losing the gates
+                still to come is the cost).
     time        finishing pays finish_bonus x (1 - t / max_time_s), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
@@ -139,7 +144,7 @@ from Wrapper import score                                           # noqa: E402
 CONTROL_HZ = 15
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "detect", "close_call", "slow", "step",
-                "crash", "finish")
+                "crash", "finish", "stall")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
 # on the way out; behind the unknown window (its run back) and before the finish the
@@ -168,6 +173,9 @@ class RewardConfig:
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
     detect_bonus: float = 10.0       # per accepted detection of the next window
     detect_cap: int = 10             # detections paid per leg
+    stall_s: float = 3.0            # end the episode after this long without getting closer (0: off)
+    stall_min_m: float = 0.10       # ... closer, by at least this, than its best to the next opening
+    stall_penalty: float = 0.0      # paid when a stall ends the episode
 
 class RaceVecEnv:
     """n_worlds P5 races in one crazyflow Sim, each on its own random layout."""
@@ -217,6 +225,8 @@ class RaceVecEnv:
         self.t = np.zeros(self.n)
         self.pts = np.zeros(self.n)                 # Wrapper.score() points so far
         self.dist = np.zeros(self.n)                # to the next true opening
+        self.best_d = np.zeros(self.n)              # closest to it so far (stall check)
+        self.best_t = np.zeros(self.n)              # when best_d last improved by stall_min_m
         self.seen = np.zeros(self.n, bool)
         self.detects: List[Dict[int, int]] = [{} for _ in range(self.n)]   # leg -> detections paid
         # every world's solid boxes (plates + stands) in world coordinates, for the
@@ -293,6 +303,8 @@ class RaceVecEnv:
             self.pts[w] = score(spec, k)[0]
             self.start_pts[w] = self.pts[w] - score(spec, 0)[0]
             self.dist[w] = self.courses[w].distance_to_next(p[w])
+            self.best_d[w] = self.dist[w]
+            self.best_t[w] = 0.0
             self.obstacles[w] = self._world_boxes(w)
             self.clearance[w] = self._clearance(w, p[w])
             self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
@@ -481,9 +493,12 @@ class RaceVecEnv:
                 d_old = float(np.linalg.norm(p[w] - target.centre))
                 T["progress"][w] = rc.progress_weight * (self.dist[w] - d_old)
                 self.dist[w] = d if d is not None else 0.0
+                self.best_d[w], self.best_t[w] = self.dist[w], self.t[w]    # a new leg: a new best
             elif d is not None:
                 T["progress"][w] = rc.progress_weight * (self.dist[w] - d)
                 self.dist[w] = d
+                if d < self.best_d[w] - rc.stall_min_m:
+                    self.best_d[w], self.best_t[w] = d, self.t[w]
             complete[w] = course.complete
             info["gates"][w] = course.passed
             self.clearance[w] = self._clearance(w, p[w])
@@ -496,7 +511,12 @@ class RaceVecEnv:
         T["crash"] = np.where(crashed, rc.crash_penalty, 0.0)
         finished = complete & ~crashed
         T["finish"] = np.where(finished, rc.finish_bonus * np.clip(1 - self.t / self.max_time_s, 0, 1), 0.0)
-        terminated = crashed | complete
+        # a stall: stall_s without getting stall_min_m closer to the next opening than its
+        # best so far. It ends the episode as a failure (terminated, not bootstrapped), so
+        # hovering or wandering forfeits the gates still to come
+        stalled = ~crashed & ~complete & (rc.stall_s > 0) & (self.t - self.best_t >= rc.stall_s)
+        T["stall"] = np.where(stalled, rc.stall_penalty, 0.0)
+        terminated = crashed | complete | stalled
         truncated = ~terminated & (self.t >= self.max_time_s)
 
         # 4. perception and the next observation
@@ -507,7 +527,7 @@ class RaceVecEnv:
         obs = self._obs(p, v, yaw)
 
         info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
-                    touched=touched, outside=outside, low=low, clearance=self.clearance.copy(),
+                    touched=touched, outside=outside, low=low, stalled=stalled, clearance=self.clearance.copy(),
                     detected=self.seen.copy())
         # each term's sum over the episode so far (read it for the worlds that ended: they
         # are reset below); summed over REWARD_TERMS it is the episode's return
