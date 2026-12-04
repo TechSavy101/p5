@@ -84,6 +84,10 @@ THE REWARD (RewardConfig; change it in one place and say so)
                   * dropping under 0.10 m.
     miss        miss_penalty for crossing a window's plane outside its
                 opening. GateCourse calls this MISSED; scoring goes on.
+    close call  every frame the drone's centre is within close_call_padding_m
+                of a board or stand surface (the TRUE geometry, exact
+                point-to-box distance): close_call_penalty x (1 - d / padding),
+                0 at the padding boundary, the full penalty at d = 0.
     time        finishing pays finish_bonus x (1 - t / max_time_s), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
@@ -131,6 +135,8 @@ class RewardConfig:
     miss_penalty: float = -10.0     # crossed a window's plane outside its opening
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing
     step_penalty: float = -1     # per 66.7 ms frame
+    close_call_penalty: float = -2.0   # per frame at contact; 0 at close_call_padding_m
+    close_call_padding_m: float = 0.15  # drone centre -> nearest board/stand surface
 
 
 class RaceVecEnv:
@@ -174,6 +180,10 @@ class RaceVecEnv:
         self.pts = np.zeros(self.n)                 # Wrapper.score() points so far
         self.dist = np.zeros(self.n)                # to the next true opening
         self.seen = np.zeros(self.n, bool)
+        # every world's solid boxes (plates + stands) in world coordinates, for the
+        # close-call penalty: centres (K, 3), rotations (K, 3, 3), half sizes (K, 3)
+        self.obstacles: List[Optional[tuple]] = [None] * self.n
+        self.clearance = np.full(self.n, np.inf)    # drone centre -> nearest box surface
         # velocity as splat_hitl's runtime measures it: the change in position over
         # the last frame, zero on a run's first frame (not crazyflow's true velocity)
         self.vel = np.zeros((self.n, 3))
@@ -216,11 +226,35 @@ class RaceVecEnv:
             self.t[w] = 0.0
             self.pts[w] = score(spec, 0)[0]
             self.dist[w] = self.courses[w].distance_to_next(p[w])
+            self.obstacles[w] = self._world_boxes(w)
+            self.clearance[w] = self._clearance(w, p[w])
             self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
             self.last_cmd[w] = (0.0, 0.0, 0.0, p[w, 2])
         self.plant.reset(mask)
         self._perceive(mask, p, v, yaw)
         return self._obs(p, v, yaw)
+
+    # ------------------------------------------------------------------ obstacles (reward only)
+    def _world_boxes(self, w):
+        """World w's boards and stands as world-frame boxes (centres, rotations, half sizes).
+        Ground truth: for the close-call reward only, never an input."""
+        cs, Rs, hss = [], [], []
+        for name, (o, R) in self.env.layouts[w].poses.items():
+            board = self.env.boards[name]
+            for c, hs in board.boxes + board.stands:
+                cs.append(o + R @ c)
+                Rs.append(R)
+                hss.append(hs)
+        return np.array(cs), np.array(Rs), np.array(hss)
+
+    def _clearance(self, w, p):
+        """Distance from point p to the nearest of world w's boxes (negative inside one)."""
+        cs, Rs, hss = self.obstacles[w]
+        local = np.einsum("kji,kj->ki", Rs, p - cs)         # R^T (p - c), each box's frame
+        q = np.abs(local) - hss
+        outside = np.linalg.norm(np.maximum(q, 0.0), axis=1)
+        inside = np.minimum(q.max(axis=1), 0.0)
+        return float(np.min(outside + inside))
 
     # ------------------------------------------------------------------ perception (FinalRacer)
     def image(self, w, p, yaw, depth_all=None):
@@ -320,6 +354,10 @@ class RaceVecEnv:
                 self.dist[w] = d
             complete[w] = course.complete
             info["gates"][w] = course.passed
+            self.clearance[w] = self._clearance(w, p[w])
+            if rc.close_call_padding_m > 0 and self.clearance[w] < rc.close_call_padding_m:
+                closeness = 1.0 - max(self.clearance[w], 0.0) / rc.close_call_padding_m
+                reward[w] += rc.close_call_penalty * closeness
         reward = np.where(crashed, reward + rc.crash_penalty, reward)
         finished = complete & ~crashed
         reward = np.where(finished, reward + rc.finish_bonus * np.clip(1 - self.t / self.max_time_s, 0, 1),
@@ -331,8 +369,8 @@ class RaceVecEnv:
         self._perceive(~terminated, p, v, yaw)
         obs = self._obs(p, v, yaw)
 
-        info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(), time_s=self.t.copy(), crashed=crashed, complete=finished,
-                    touched=touched, outside=outside, low=low)
+        info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
+                    touched=touched, outside=outside, low=low, clearance=self.clearance.copy())
         done = terminated | truncated
         if done.any():
             info["final_obs"] = obs.copy()

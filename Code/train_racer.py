@@ -86,7 +86,7 @@ class PPOConfig:
     hidden: Sequence[int] = (128, 128)
     init_log_std: float = -0.5
     seed: int = 0
-    max_time_s: float = 45.0
+    max_time_s: float = 20.0
     depth_width: int = 96
     images: str = "mjx"             # "mjx" or "splat": see IMAGES above
     splat_backend: str = "auto"
@@ -280,14 +280,14 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     T, N = cfg.rollout, cfg.worlds
     ep_ret = np.zeros(N)
     best = -np.inf
-    recent = []                                     # finished episodes: (return, points, time, complete, crash)
+    recent = []                                     # finished episodes: (return, points, time, complete, crash, gates)
     log_path = os.path.join(run_dir, "progress.csv")
     new_log = not os.path.exists(log_path) or not resume
     fh = open(log_path, "w" if new_log else "a", newline="")
     writer = csv.writer(fh)
     if new_log:
         writer.writerow(["update", "steps", "fps", "episodes", "return", "points", "complete_pct",
-                         "crash_pct", "finish_time_s", "pg", "vf", "kl", "clipfrac", "std"])
+                         "crash_pct", "finish_time_s", "gates_mean", "gates_max", "pg", "vf", "kl", "clipfrac", "std"])
     update = 0
     try:
         while done_steps < cfg.total_steps:
@@ -309,7 +309,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                 buf["done"][t] = (term | trunc).astype(np.float32)
                 for w in np.flatnonzero(term | trunc):
                     recent.append((ep_ret[w], info["points"][w], info["time_s"][w],
-                                   bool(info["complete"][w]), bool(info["crashed"][w])))
+                                   bool(info["complete"][w]), bool(info["crashed"][w]), int(info["gates"][w])))
                     ep_ret[w] = 0.0
                     n_ep += 1
                 obs = obs2
@@ -325,17 +325,18 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             comp = np.array([e[3] for e in recent]) if recent else np.zeros(1)
             crash = np.array([e[4] for e in recent]) if recent else np.zeros(1)
             ft = np.array([e[2] for e in recent if e[3]])
+            gates = np.array([e[5] for e in recent]) if recent else np.zeros(1)   # legs passed, every episode
             std = float(np.exp(np.asarray(agent.params["params"]["log_std"])).mean())
             row = [update, done_steps, round(fps, 1), n_ep, round(R.mean(), 2), round(P.mean(), 2),
                    round(100 * comp.mean(), 1), round(100 * crash.mean(), 1),
-                   round(ft.mean(), 2) if len(ft) else "", round(stats["pg"], 4), round(stats["vf"], 3),
+                   round(ft.mean(), 2) if len(ft) else "", round(gates.mean(), 2), int(gates.max()), round(stats["pg"], 4), round(stats["vf"], 3),
                    round(stats["kl"], 4), round(stats["clipfrac"], 3), round(std, 3)]
             writer.writerow(row)
             fh.flush()
             print("upd %4d  steps %8d  %5.0f fps | return %7.1f  points %5.1f  complete %5.1f%%  "
-                  "crash %5.1f%%  finish %s | kl %.4f std %.2f"
+                  "crash %5.1f%%  finish %s | kl %.4f std %.2f | gates %.2f (max %d)"
                   % (update, done_steps, fps, R.mean(), P.mean(), 100 * comp.mean(), 100 * crash.mean(),
-                     "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std))
+                     "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
             agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
             # best: most points, then fastest finishes
             if recent:
@@ -420,10 +421,14 @@ def main(argv=None):
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
     ap.add_argument("--gate_bonus", type=float, default=20.0, help = "Per Window Passed weight.")
     ap.add_argument("--progress_weight", type=float, default=10.0, help = "Per metre closer to the next true opening.")
-    ap.add_argument("--crash_penalty", type=float, default=-200.0, help = "Board contact, geofence, floor: episode over.")
+    ap.add_argument("--crash_penalty", type=float, default=-300.0, help = "Board contact, geofence, floor: episode over.")
     ap.add_argument("--miss_penalty", type=float, default=-10.0, help = "Crossed a window's plane outside its opening weight.")
     ap.add_argument("--finish_bonus", type=float, default=100.0, help = "x (1 - t / max_time_s) on finishing.")
-    ap.add_argument("--step_penalty", type=float, default=-.02, help = "Penalty weight for each step.")
+    ap.add_argument("--step_penalty", type=float, default=-.1, help = "Penalty weight for each step.")
+    ap.add_argument("--close_call_penalty", type=float, default=-2.0,
+                    help="Per-step penalty at board contact, ramping linearly to 0 at the padding.")
+    ap.add_argument("--close_call_padding", type=float, default=0.05,
+                    help="Metres from a board/stand surface where the close-call penalty starts (0: off).")
     a = ap.parse_args(argv)
     images = "splat" if a.splat else ("mjx" if a.mjx else None)
     if a.eval:
@@ -438,7 +443,9 @@ def main(argv=None):
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
     train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
-                                     miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty), run_dir, resume=a.resume)
+                                     miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty,
+                                     close_call_penalty=a.close_call_penalty,
+                                     close_call_padding_m=a.close_call_padding), run_dir, resume=a.resume)
     return 0
 
 
