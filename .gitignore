@@ -1,0 +1,8 @@
+# training checkpoints (train_racer.py)
+*.pkl
+
+# training runs, eval outputs and perception recordings
+runs/
+
+# MuJoCo logs (written to whichever directory a script runs from)
+MUJOCO_LOG.TXT
