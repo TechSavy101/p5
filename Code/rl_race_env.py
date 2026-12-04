@@ -148,8 +148,8 @@ class RewardConfig:
     close_call_padding_m: float = 0.15  # drone centre -> nearest board/stand surface
     slow_penalty: float = -0.5      # per frame when stopped; 0 at slow_speed_ms
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
-    detect_bonus: float = 2.0       # per accepted detection of the next window
-    detect_cap: int = 5             # detections paid per leg
+    detect_bonus: float = 10.0       # per accepted detection of the next window
+    detect_cap: int = 10             # detections paid per leg
 
 class RaceVecEnv:
     """n_worlds P5 races in one crazyflow Sim, each on its own random layout."""

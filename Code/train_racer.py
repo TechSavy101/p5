@@ -367,14 +367,22 @@ def perception_markers(env: RaceVecEnv, w: int) -> list:
                   frame with an accepted detection
         magenta   locked (>= HITS_LOCK detections)
         grey      still the prior (the training map, or the outbound leg flipped)
-    A white sphere marks the drone, and a yellow dotted line runs from it to the
+    A white sphere marks the drone, a red arrow from it shows where its camera
+    looks (the body's +x, with roll and pitch), and a yellow dotted line runs from it to the
     estimate it is flying at. The true openings stay green (crazyflow_env)."""
     import mujoco
     from policy import HITS_LOCK
     racer = env.racers[w]
     p = np.asarray(env.sim.data.states.pos[w, 0], float)
+    quat = np.asarray(env.sim.data.states.quat[w, 0], float)
     S, A = mujoco.mjtGeom.mjGEOM_SPHERE, mujoco.mjtGeom.mjGEOM_ARROW
     out = [dict(type=S, pos=p, size=np.full(3, 0.035), rgba=np.array([1.0, 1.0, 1.0, 1.0]))]
+    # the camera's optical axis: fpv_cam (euler 0 -90 -90) looks along the body's +x,
+    # so it rolls and pitches with the drone. crazyflow quaternions are xyzw (scipy's order)
+    from scipy.spatial.transform import Rotation
+    cam_fwd = Rotation.from_quat(quat).as_matrix()[:, 0]
+    out.append(dict(type=A, pos=p, mat=_frame_z(cam_fwd), size=np.array([0.012, 0.012, 0.3]),
+                    rgba=np.array([1.0, 0.0, 0.0, 1.0])))
     for i, e in sorted(racer.est.items()):
         current = i == racer.leg
         if current:
@@ -394,12 +402,15 @@ def perception_markers(env: RaceVecEnv, w: int) -> list:
 
 
 def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=None,
-             images=None, splat_backend=None, video=None, video_wh=(960, 540), follow=True):
+             images=None, splat_backend=None, video=None, video_wh=(960, 540), follow=True,
+             perception_dir=None):
     """Fly one episode on each of `worlds` fresh layouts with the mean action; print the
     race result per world as Wrapper.py would. video: save world view_world's flight
     (offscreen, 15 fps) to this path, .gif, or .mp4 if imageio-ffmpeg is installed.
     watch / video draw perception's estimates (perception_markers); follow: a chase
-    camera on the drone instead of the whole course."""
+    camera on the drone instead of the whole course. perception_dir: record every depth
+    image world view_world's perception is handed, draw what it found and the true
+    opening on it, and save the frames, a video and errors.csv there (perception_debug)."""
     with open(path, "rb") as fh:
         saved = pickle.load(fh)["cfg"]
     cfg = PPOConfig(**{**saved, "worlds": worlds, "seed": seed})
@@ -417,12 +428,25 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     over = np.zeros(worlds, bool)
     result = [None] * worlds
     frames = []
+    rec = None
+    if perception_dir:
+        from perception_debug import PerceptionRecorder
+        rec = PerceptionRecorder(env, view_world)
+    step_i = 0
     if watch or video:
         import crazyflow_env as ce
     while not over.all():
         a, _, _ = agent.act(obs, deterministic=True)
+        step_i += 1
+        if rec is not None:
+            rec.step_i = step_i
         obs, r, term, trunc, info = env.step(a)
         for w in np.flatnonzero((term | trunc) & ~over):
+            if rec is not None and w == view_world:
+                # the world is reset onto a new layout in this same step: drop what
+                # perception saw of the new layout, and stop recording
+                rec.frames = [f for f in rec.frames if f["step"] < step_i or f["leg_i"] != 0 or f["t"] > 0]
+                rec.stop()
             over[w] = True
             result[w] = (info["points"][w], info["time_s"][w], bool(info["complete"][w]),
                          bool(info["crashed"][w]), int(info["gates"][w]))
@@ -446,6 +470,9 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
         else:
             imageio.mimsave(video, frames, fps=15, macro_block_size=1)   # needs imageio-ffmpeg
         print("saved world %d's flight (%d frames) to %s" % (view_world, len(frames), video))
+    if rec is not None:
+        rec.stop()
+        rec.save(perception_dir)
     print("\n%s on %d fresh layouts:" % (path, worlds))
     for w, (pts, t, comp, crash, g) in enumerate(result):
         print("  world %2d: %3d / 100 points, %2d / 9 legs, %5.1f s  %s"
@@ -479,6 +506,9 @@ def main(argv=None):
     ap.add_argument("--watch", action="store_true", help="with --eval: draw world 0")
     ap.add_argument("--video", default=None, metavar="PATH",
                     help="with --eval: save the viewed world's flight, .gif (or .mp4 with imageio-ffmpeg)")
+    ap.add_argument("--perception-video", default=None, metavar="DIR",
+                    help="with --eval: save the depth images perception gets in the viewed world, "
+                         "with the detected holes, centres and the true opening drawn, as PNGs + video")
     ap.add_argument("--view", type=int, default=0, help="with --eval: the world --watch / --video show")
     ap.add_argument("--wide", action="store_true",
                     help="with --watch / --video: the fixed whole-course camera, not the chase camera")
@@ -502,9 +532,9 @@ def main(argv=None):
                     help="Metres from a board/stand surface where the close-call penalty starts (0: off).")
     ap.add_argument("--slow_penalty", type=float, default=-0.5,
                     help="Per-step penalty when stopped, ramping linearly to 0 at --slow_speed.")
-    ap.add_argument("--detect_bonus", type=float, default=2.0,
+    ap.add_argument("--detect_bonus", type=float, default=15.0,
                     help="Per accepted perception detection of the next window (0: off).")
-    ap.add_argument("--detect_cap", type=int, default=5, help="Detections paid per leg.")
+    ap.add_argument("--detect_cap", type=int, default=10, help="Detections paid per leg.")
     ap.add_argument("--slow_speed", type=float, default=0.3,
                     help="Measured speed (m/s) under which the slow penalty applies (0: off).")
     a = ap.parse_args(argv)
@@ -512,7 +542,7 @@ def main(argv=None):
     if a.eval:
         evaluate(a.eval, worlds=a.worlds, watch=a.watch, images=images,
                  splat_backend=a.splat_backend, video=a.video, view_world=a.view,
-                 follow=not a.wide)
+                 follow=not a.wide, perception_dir=a.perception_video)
         return 0
     cfg = PPOConfig(worlds=a.worlds, total_steps=a.steps, rollout=a.rollout, lr=a.lr, seed=a.seed,
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
