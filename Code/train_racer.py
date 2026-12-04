@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""PPO for the P5 race on RaceVecEnv: train, resume, evaluate, watch.
+
+    python Code/train_racer.py                                  # train, 16 worlds, runs/racer/
+    python Code/train_racer.py --worlds 32 --steps 2000000 --run big
+    python Code/train_racer.py --resume runs/racer/latest.pkl   # carry on
+    python Code/train_racer.py --eval runs/racer/best.pkl       # 16 fresh layouts, deterministic
+    python Code/train_racer.py --eval runs/racer/best.pkl --watch   # ... and draw world 0
+    python Code/train_racer.py --splat                          # perception sees the splat (GPU)
+
+IMAGES: what FinalRacer's perception is handed (RaceVecEnv's `images`).
+  default   depth from MJX ray casting against the MuJoCo boards, --depth-width
+            wide, no RGB: fast, any machine.
+  --splat   RGB + depth rendered from the Gaussian splat, each world's boards cut
+            out of it and moved to that world's random layout (splat_worlds.py),
+            with Wrapper.py's renderer at the contract's size (p5_contract.json).
+            --splat-backend gpu (gsplat in this process: torch + gsplat + CUDA),
+            cpu (numpy: seconds per frame, smoke tests only) or auto.
+  The choice is saved in the checkpoint; --eval flies with it unless --splat /
+  --mjx says otherwise.
+
+Every rollout is collected on freshly drawn layouts: a world that ends is reset
+onto a new random course (crazyflow_env's perturbation). The policy has to fly
+what FinalRacer's perception reports, not a memorised course.
+
+PPO, plainly (Schulman et al. 2017):
+  * Gaussian policy with a state-independent log-std; separate actor and critic
+    MLPs (tanh);
+  * GAE(lambda), clipped surrogate, value loss, a little entropy;
+  * running observation normalisation, saved with the weights;
+  * time-limit truncation bootstrapped with V(final obs), so running out of
+    time is not taught as a crash.
+Everything is jitted except the environment: perception is numpy, per world.
+
+Logs: runs/<run>/progress.csv, one row per update:
+  * the mean return of the episodes that ended;
+  * completion and crash rates;
+  * mean Wrapper.score() points;
+  * the mean time of the completed runs.
+Checkpoints: latest.pkl every update, best.pkl at the highest smoothed
+(points, -time).
+"""
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("SCIPY_ARRAY_API", "1")
+
+import argparse
+import csv
+import math
+import pickle
+import sys
+import time
+from dataclasses import asdict, dataclass
+from typing import Sequence
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+import flax.linen as nn
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from crazyflow_env import PerturbConfig                     # noqa: E402
+from rl_race_env import ACT_DIM, OBS_DIM, RaceVecEnv, RewardConfig   # noqa: E402
+
+
+# --------------------------------------------------------------------------- #
+@dataclass
+class PPOConfig:
+    worlds: int = 16
+    rollout: int = 128              # steps per world per update (8.5 s of flight)
+    total_steps: int = 1_000_000
+    lr: float = 3e-4
+    gamma: float = 0.99
+    lam: float = 0.95
+    clip: float = 0.2
+    epochs: int = 4
+    minibatches: int = 4
+    vf_coef: float = 0.5
+    ent_coef: float = 0.0
+    max_grad_norm: float = 0.5
+    hidden: Sequence[int] = (128, 128)
+    init_log_std: float = -0.5
+    seed: int = 0
+    max_time_s: float = 45.0
+    depth_width: int = 96
+    images: str = "mjx"             # "mjx" or "splat": see IMAGES above
+    splat_backend: str = "auto"
+    reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
+
+
+class RunningMeanStd:
+    """Observation normalisation (Welford, batched)."""
+
+    def __init__(self, shape):
+        self.mean = np.zeros(shape, np.float64)
+        self.var = np.ones(shape, np.float64)
+        self.count = 1e-4
+
+    def update(self, x):
+        x = np.asarray(x, np.float64)
+        bm, bv, bc = x.mean(0), x.var(0), x.shape[0]
+        d = bm - self.mean
+        tot = self.count + bc
+        self.mean = self.mean + d * bc / tot
+        self.var = (self.var * self.count + bv * bc + d ** 2 * self.count * bc / tot) / tot
+        self.count = tot
+
+    def norm(self, x):
+        return np.clip((x - self.mean) / np.sqrt(self.var + 1e-8), -10, 10).astype(np.float32)
+
+    def state(self):
+        return {"mean": self.mean, "var": self.var, "count": self.count}
+
+    def load(self, d):
+        self.mean, self.var, self.count = d["mean"], d["var"], d["count"]
+
+
+class MLP(nn.Module):
+    hidden: Sequence[int]
+    out: int
+    out_scale: float = 1.0
+
+    @nn.compact
+    def __call__(self, x):
+        for h in self.hidden:
+            x = nn.tanh(nn.Dense(h, kernel_init=nn.initializers.orthogonal(math.sqrt(2)))(x))
+        return nn.Dense(self.out, kernel_init=nn.initializers.orthogonal(self.out_scale))(x)
+
+
+class ActorCritic(nn.Module):
+    hidden: Sequence[int]
+    init_log_std: float
+
+    def setup(self):
+        self.actor = MLP(self.hidden, ACT_DIM, 0.01)
+        self.critic = MLP(self.hidden, 1, 1.0)
+        self.log_std = self.param("log_std", lambda k: jnp.full((ACT_DIM,), self.init_log_std))
+
+    def __call__(self, x):
+        return self.actor(x), self.log_std, self.critic(x)[..., 0]
+
+
+def gauss_logp(a, mu, log_std):
+    return jnp.sum(-0.5 * ((a - mu) / jnp.exp(log_std)) ** 2 - log_std - 0.5 * math.log(2 * math.pi), -1)
+
+
+# --------------------------------------------------------------------------- #
+class PPO:
+    def __init__(self, cfg: PPOConfig):
+        self.cfg = cfg
+        self.net = ActorCritic(tuple(cfg.hidden), cfg.init_log_std)
+        self.key = jax.random.PRNGKey(cfg.seed)
+        self.key, k = jax.random.split(self.key)
+        self.params = self.net.init(k, jnp.zeros((1, OBS_DIM)))
+        self.tx = optax.chain(optax.clip_by_global_norm(cfg.max_grad_norm), optax.adam(cfg.lr, eps=1e-5))
+        self.opt = self.tx.init(self.params)
+        self.obs_rms = RunningMeanStd(OBS_DIM)
+
+        net, c = self.net, cfg
+
+        @jax.jit
+        def act(params, obs, key):
+            mu, log_std, v = net.apply(params, obs)
+            a = mu + jnp.exp(log_std) * jax.random.normal(key, mu.shape)
+            return a, gauss_logp(a, mu, log_std), v
+
+        @jax.jit
+        def act_mean(params, obs):
+            mu, _, _ = net.apply(params, obs)
+            return mu
+
+        @jax.jit
+        def value(params, obs):
+            return net.apply(params, obs)[2]
+
+        def loss_fn(params, b):
+            mu, log_std, v = net.apply(params, b["obs"])
+            logp = gauss_logp(b["act"], mu, log_std)
+            ratio = jnp.exp(logp - b["logp"])
+            adv = (b["adv"] - b["adv"].mean()) / (b["adv"].std() + 1e-8)
+            pg = -jnp.minimum(ratio * adv, jnp.clip(ratio, 1 - c.clip, 1 + c.clip) * adv).mean()
+            vl = 0.5 * ((v - b["ret"]) ** 2).mean()
+            ent = jnp.sum(log_std + 0.5 * math.log(2 * math.pi * math.e))
+            loss = pg + c.vf_coef * vl - c.ent_coef * ent
+            return loss, {"pg": pg, "vf": vl, "ent": ent,
+                          "kl": ((ratio - 1) - jnp.log(ratio)).mean(),
+                          "clipfrac": (jnp.abs(ratio - 1) > c.clip).mean()}
+
+        @jax.jit
+        def update(params, opt, b):
+            (_, stats), g = jax.value_and_grad(loss_fn, has_aux=True)(params, b)
+            upd, opt = self.tx.update(g, opt, params)
+            return optax.apply_updates(params, upd), opt, stats
+
+        self._act, self._act_mean, self._value, self._update = act, act_mean, value, update
+
+    # -- persistence ---------------------------------------------------------
+    def save(self, path, extra=None):
+        with open(path, "wb") as fh:
+            pickle.dump({"params": jax.device_get(self.params), "opt": jax.device_get(self.opt),
+                         "obs_rms": self.obs_rms.state(), "cfg": asdict(self.cfg),
+                         "obs_dim": OBS_DIM, "act_dim": ACT_DIM, **(extra or {})}, fh)
+
+    def load(self, path):
+        with open(path, "rb") as fh:
+            d = pickle.load(fh)
+        if d.get("obs_dim") != OBS_DIM or d.get("act_dim") != ACT_DIM:
+            raise ValueError("%s was trained with obs %s / act %s, this code has %d / %d"
+                             % (path, d.get("obs_dim"), d.get("act_dim"), OBS_DIM, ACT_DIM))
+        self.params, self.opt = d["params"], d["opt"]
+        self.obs_rms.load(d["obs_rms"])
+        return d
+
+    # -- acting ---------------------------------------------------------------
+    def act(self, obs, deterministic=False):
+        x = jnp.asarray(self.obs_rms.norm(obs))
+        if deterministic:
+            return np.asarray(self._act_mean(self.params, x)), None, None
+        self.key, k = jax.random.split(self.key)
+        a, logp, v = self._act(self.params, x, k)
+        return np.asarray(a), np.asarray(logp), np.asarray(v)
+
+    def value(self, obs):
+        return np.asarray(self._value(self.params, jnp.asarray(self.obs_rms.norm(obs))))
+
+    # -- learning --------------------------------------------------------------
+    def learn(self, buf):
+        """buf: obs (T, N, D) normalised, act, logp, val, rew, done (T, N), last_val (N)."""
+        c = self.cfg
+        T, N = buf["rew"].shape
+        adv = np.zeros((T, N), np.float32)
+        last = np.zeros(N, np.float32)
+        for t in reversed(range(T)):
+            nv = buf["last_val"] if t == T - 1 else buf["val"][t + 1]
+            nonterm = 1.0 - buf["done"][t]
+            delta = buf["rew"][t] + c.gamma * nv * nonterm - buf["val"][t]
+            last = delta + c.gamma * c.lam * nonterm * last
+            adv[t] = last
+        ret = adv + buf["val"]
+        flat = {"obs": buf["obs"].reshape(T * N, -1), "act": buf["act"].reshape(T * N, -1),
+                "logp": buf["logp"].reshape(-1), "adv": adv.reshape(-1), "ret": ret.reshape(-1)}
+        idx = np.arange(T * N)
+        mb = (T * N) // c.minibatches
+        stats = []
+        for _ in range(c.epochs):
+            np.random.shuffle(idx)
+            for k in range(c.minibatches):
+                j = idx[k * mb:(k + 1) * mb]
+                b = {kk: jnp.asarray(vv[j]) for kk, vv in flat.items()}
+                self.params, self.opt, s = self._update(self.params, self.opt, b)
+                stats.append(jax.device_get(s))
+        return {k: float(np.mean([s[k] for s in stats])) for k in stats[0]}
+
+
+# --------------------------------------------------------------------------- #
+def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=None):
+    return RaceVecEnv(n_worlds=cfg.worlds, seed=cfg.seed if seed is None else seed, perturb=perturb,
+                      reward=reward, max_time_s=cfg.max_time_s, depth_width=cfg.depth_width,
+                      images=cfg.images, splat_backend=cfg.splat_backend)
+
+
+def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir: str, resume=None):
+    os.makedirs(run_dir, exist_ok=True)
+    agent = PPO(cfg)
+    done_steps = 0
+    if resume:
+        d = agent.load(resume)
+        done_steps = int(d.get("steps", 0))
+        print("resumed %s at %d steps" % (resume, done_steps))
+    env = make_env(cfg, perturb, reward)
+    print(env.splat.describe() if env.splat is not None
+          else "mjx images: depth only, %d px wide" % cfg.depth_width)
+    obs = env.reset()
+    agent.obs_rms.update(obs)
+    T, N = cfg.rollout, cfg.worlds
+    ep_ret = np.zeros(N)
+    best = -np.inf
+    recent = []                                     # finished episodes: (return, points, time, complete, crash)
+    log_path = os.path.join(run_dir, "progress.csv")
+    new_log = not os.path.exists(log_path) or not resume
+    fh = open(log_path, "w" if new_log else "a", newline="")
+    writer = csv.writer(fh)
+    if new_log:
+        writer.writerow(["update", "steps", "fps", "episodes", "return", "points", "complete_pct",
+                         "crash_pct", "finish_time_s", "pg", "vf", "kl", "clipfrac", "std"])
+    update = 0
+    try:
+        while done_steps < cfg.total_steps:
+            t0 = time.time()
+            buf = {k: np.zeros((T, N) + s, np.float32) for k, s in
+                   (("obs", (OBS_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
+                    ("rew", ()), ("done", ()))}
+            n_ep = 0
+            for t in range(T):
+                a, logp, v = agent.act(obs)
+                buf["obs"][t] = agent.obs_rms.norm(obs)
+                buf["act"][t], buf["logp"][t], buf["val"][t] = a, logp, v
+                obs2, r, term, trunc, info = env.step(a)
+                ep_ret += r                             # the episode's own reward, in points
+                r = r.astype(np.float32) * cfg.reward_scale
+                if trunc.any():                         # bootstrap time-outs: not a failure
+                    r[trunc] += cfg.gamma * agent.value(info["final_obs"][trunc])
+                buf["rew"][t] = r
+                buf["done"][t] = (term | trunc).astype(np.float32)
+                for w in np.flatnonzero(term | trunc):
+                    recent.append((ep_ret[w], info["points"][w], info["time_s"][w],
+                                   bool(info["complete"][w]), bool(info["crashed"][w])))
+                    ep_ret[w] = 0.0
+                    n_ep += 1
+                obs = obs2
+                agent.obs_rms.update(obs)
+            buf["last_val"] = agent.value(obs)
+            stats = agent.learn(buf)
+            done_steps += T * N
+            update += 1
+            fps = T * N / (time.time() - t0)
+            recent = recent[-200:]
+            R = np.array([e[0] for e in recent]) if recent else np.zeros(1)
+            P = np.array([e[1] for e in recent]) if recent else np.zeros(1)
+            comp = np.array([e[3] for e in recent]) if recent else np.zeros(1)
+            crash = np.array([e[4] for e in recent]) if recent else np.zeros(1)
+            ft = np.array([e[2] for e in recent if e[3]])
+            std = float(np.exp(np.asarray(agent.params["params"]["log_std"])).mean())
+            row = [update, done_steps, round(fps, 1), n_ep, round(R.mean(), 2), round(P.mean(), 2),
+                   round(100 * comp.mean(), 1), round(100 * crash.mean(), 1),
+                   round(ft.mean(), 2) if len(ft) else "", round(stats["pg"], 4), round(stats["vf"], 3),
+                   round(stats["kl"], 4), round(stats["clipfrac"], 3), round(std, 3)]
+            writer.writerow(row)
+            fh.flush()
+            print("upd %4d  steps %8d  %5.0f fps | return %7.1f  points %5.1f  complete %5.1f%%  "
+                  "crash %5.1f%%  finish %s | kl %.4f std %.2f"
+                  % (update, done_steps, fps, R.mean(), P.mean(), 100 * comp.mean(), 100 * crash.mean(),
+                     "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std))
+            agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
+            # best: most points, then fastest finishes
+            if recent:
+                key = P.mean() - (0.01 * ft.mean() if len(ft) else 1.0)
+                if key > best:
+                    best = key
+                    agent.save(os.path.join(run_dir, "best.pkl"), {"steps": done_steps})
+    finally:
+        fh.close()
+        env.close()
+
+
+def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=None,
+             images=None, splat_backend=None):
+    """Fly one episode on each of `worlds` fresh layouts with the mean action; print the
+    race result per world as Wrapper.py would."""
+    with open(path, "rb") as fh:
+        saved = pickle.load(fh)["cfg"]
+    cfg = PPOConfig(**{**saved, "worlds": worlds, "seed": seed})
+    agent = PPO(cfg)
+    agent.load(path)
+    if max_time_s:
+        cfg.max_time_s = max_time_s
+    if images:
+        cfg.images = images
+    if splat_backend:
+        cfg.splat_backend = splat_backend
+    env = make_env(cfg, PerturbConfig(), RewardConfig())
+    print("images: %s" % (env.splat.describe() if env.splat is not None else "mjx"))
+    obs = env.reset()
+    over = np.zeros(worlds, bool)
+    result = [None] * worlds
+    if watch:
+        import crazyflow_env as ce
+    while not over.all():
+        a, _, _ = agent.act(obs, deterministic=True)
+        obs, r, term, trunc, info = env.step(a)
+        for w in np.flatnonzero((term | trunc) & ~over):
+            over[w] = True
+            result[w] = (info["points"][w], info["time_s"][w], bool(info["complete"][w]),
+                         bool(info["crashed"][w]), int(info["gates"][w]))
+        if watch and not over[view_world]:
+            ce.draw(env.env, view_world)
+    print("\n%s on %d fresh layouts:" % (path, worlds))
+    for w, (pts, t, comp, crash, g) in enumerate(result):
+        print("  world %2d: %3d / 100 points, %2d / 9 legs, %5.1f s  %s"
+              % (w, pts, g, t, "COMPLETE" if comp else ("CRASH" if crash else "timeout")))
+    P = np.array([x[0] for x in result])
+    C = np.array([x[2] for x in result])
+    T = np.array([x[1] for x in result if x[2]])
+    print("  mean %.1f points, %d / %d complete%s"
+          % (P.mean(), C.sum(), worlds, ", mean finish %.1f s" % T.mean() if len(T) else ""))
+    env.close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--worlds", type=int, default=PPOConfig.worlds)
+    ap.add_argument("--steps", type=int, default=PPOConfig.total_steps, help="total env steps")
+    ap.add_argument("--rollout", type=int, default=PPOConfig.rollout)
+    ap.add_argument("--lr", type=float, default=PPOConfig.lr)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-time", type=float, default=PPOConfig.max_time_s, help="episode limit, s")
+    ap.add_argument("--depth-width", type=int, default=PPOConfig.depth_width)
+    ap.add_argument("--shift", type=float, default=PerturbConfig.shift_m)
+    ap.add_argument("--yaw", type=float, default=PerturbConfig.yaw_deg)
+    ap.add_argument("--dz", type=float, default=PerturbConfig.dz_m)
+    ap.add_argument("--hole", choices=("measured", "random"), default=PerturbConfig.unknown_hole,
+                    help="the unknown window in MuJoCo: the real panel (unknown_panel.json) or "
+                         "random hole variants")
+    ap.add_argument("--run", default="racer", help="runs/<run>/")
+    ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
+    ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
+    ap.add_argument("--watch", action="store_true", help="with --eval: draw world 0")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--splat", action="store_true",
+                   help="perception sees the splat, boards moved per world (see IMAGES)")
+    g.add_argument("--mjx", action="store_true",
+                   help="perception sees MJX depth (the default; for --eval of a --splat run)")
+    ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
+                    help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
+    a = ap.parse_args(argv)
+    images = "splat" if a.splat else ("mjx" if a.mjx else None)
+    if a.eval:
+        evaluate(a.eval, worlds=a.worlds, watch=a.watch, images=images,
+                 splat_backend=a.splat_backend)
+        return 0
+    cfg = PPOConfig(worlds=a.worlds, total_steps=a.steps, rollout=a.rollout, lr=a.lr, seed=a.seed,
+                    max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
+                    splat_backend=a.splat_backend or "auto")
+    perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole)
+    run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
+    print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
+          % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
+    train(cfg, perturb, RewardConfig(), run_dir, resume=a.resume)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

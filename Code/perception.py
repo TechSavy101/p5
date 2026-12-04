@@ -87,6 +87,10 @@ class ApertureFinder:
         self.rng = np.random.default_rng(seed)   # RANSAC samples (seeded: repeatable runs)
         self._grid = None                   # cached rays for the current image size
         self.last = None                    # intermediates of the last successful find()
+        # (cam_pos (3,), cam_R (3, 3) camera -> world) for the NEXT find(), set by a
+        # sim that knows the camera's full attitude (rl_race_env). find() uses and
+        # clears it; None: the level camera at the drone's position and yaw.
+        self.camera_pose = None
 
     def _rays(self, h, w):
         """Camera rays of the subsampled pixels, scaled to unit depth (z = 1),
@@ -104,7 +108,8 @@ class ApertureFinder:
 
     # ------------------------------------------------------------------ #
     def find(self, depth_m, position, yaw, prior_centre, prior_normal,
-             gate_along=0.6, gate_side=1.0, gate_up=0.9, rgb=None, dark_is_hole=True):
+             gate_along=0.6, gate_side=1.0, gate_up=0.9, rgb=None, dark_is_hole=True,
+             cam_R=None, cam_pos=None):
         """One frame -> detection dict, or None.
 
         depth_m, rgb      the camera images (H, W) and (H, W, 3)
@@ -115,6 +120,11 @@ class ApertureFinder:
         gate_*            how far (m) from the prior a board point may be along
                           the normal, sideways, and up/down (step 3)
         dark_is_hole      treat very dark pixels inside the board as opening (step 6)
+        cam_R, cam_pos    the camera's own pose (camera -> world rotation in the
+                          x right / y down / z forward basis, and position) when
+                          it is not level at the drone's centre, e.g. a body-fixed
+                          camera that rolls and pitches with the drone. Default:
+                          self.camera_pose if set, else level at position and yaw.
 
         The dict: "centre" and "centroid" (world points of the opening: circle
         centre and hole centroid), "normal" (unit, along the flight),
@@ -130,8 +140,15 @@ class ApertureFinder:
         s = self._s
         d = depth[::s, ::s]                                     # subsampled depth
         h, w = d.shape
-        R = cam_to_world_rot(yaw)
-        p0 = np.asarray(position, float).reshape(3)             # camera = drone centre
+        if cam_R is None and self.camera_pose is not None:
+            cam_pos, cam_R = self.camera_pose
+        self.camera_pose = None                                 # one frame only
+        if cam_R is None:
+            R = cam_to_world_rot(yaw)                           # level camera
+            p0 = np.asarray(position, float).reshape(3)         # camera = drone centre
+        else:
+            R = np.asarray(cam_R, float).reshape(3, 3)
+            p0 = np.asarray(position if cam_pos is None else cam_pos, float).reshape(3)
         pc = rays * d[..., None]                                # camera frame
         P = pc @ R.T + p0                                       # world, (h, w, 3)
 

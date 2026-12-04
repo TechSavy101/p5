@@ -2,6 +2,8 @@
 # PPO training of the P5 racer (Code/train_racer.py) on a Turing GPU node.
 #   cd ~/scratch/rbe595/p5 && sbatch Code/sim_run.sbatch                                   # train, defaults
 #   sbatch Code/sim_run.sbatch --worlds 32 --steps 2000000                                 # extra args go to train_racer.py
+#   sbatch Code/sim_run.sbatch --splat                                                     # perception sees the splat (gsplat on this GPU)
+#   python Code/train_racer.py --splat --splat-backend gpu --worlds 2 --steps 64 --rollout 16   # quick GPU check first, on an interactive node
 #   RUN=racer sbatch Code/sim_run.sbatch --resume runs/racer/latest.pkl                    # carry on in runs/racer/
 #   sbatch Code/sim_run.sbatch --eval runs/racer/best.pkl                                  # evaluate a checkpoint
 # Submit from the repo root (the folder with Code/, scene/).
