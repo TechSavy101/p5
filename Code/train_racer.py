@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PPO for the P5 race on RaceVecEnv: train, resume, evaluate, watch.
 
-    python Code/train_racer.py                                  # train, 16 worlds, runs/racer/
+    python Code/train_racer.py                                  # train, 32 worlds, runs/racer/
     python Code/train_racer.py --worlds 32 --steps 2000000 --run big
     python Code/train_racer.py --resume runs/racer/latest.pkl   # carry on
     python Code/train_racer.py --eval runs/racer/best.pkl       # 16 fresh layouts, deterministic
@@ -77,8 +77,8 @@ from rl_race_env import ACT_DIM, OBS_DIM, REWARD_TERMS, RaceVecEnv, RewardConfig
 # --------------------------------------------------------------------------- #
 @dataclass
 class PPOConfig:
-    worlds: int = 16
-    rollout: int = 128              # steps per world per update (8.5 s of flight)
+    worlds: int = 32
+    rollout: int = 256              # steps per world per update (17 s of flight)
     total_steps: int = 1_000_000
     lr: float = 3e-4
     gamma: float = 0.99
