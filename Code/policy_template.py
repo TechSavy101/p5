@@ -6,4 +6,4 @@ every command that names policy_template still works:
     tools/check_setup.py --code Code                           # imports policy_template.FinalRacer
     tools/fly.py ... --policy policy_template:FinalRacer        # same class as policy:FinalRacer
 """
-from policy import FinalRacer, HoverHere  # noqa: F401  (re-exported)
+from policy import FinalRacer, HoverHere, RLRacer  # noqa: F401  (re-exported)

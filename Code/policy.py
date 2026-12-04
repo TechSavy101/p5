@@ -767,6 +767,97 @@ class FinalRacer(Policy):
                       yaw_rate_rad_s=float(yaw_rate))
 
 
+def body_to_world(v_body, yaw_rad):
+    """Body velocity (x forward, y left, z up) -> world: world_to_body's inverse."""
+    v = np.asarray(v_body, float)
+    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+    return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]])
+
+
+class RLRacer(FinalRacer):
+    """FinalRacer's perception, train_racer.py's PPO network for the motion.
+
+        python3 Code/Wrapper.py --policy policy:RLRacer
+        tools/fly.py ... --policy policy:RLRacer
+
+    The weights are Code/weights/racer.npz (tools/export_racer.py makes it from
+    a checkpoint), or the file P5_RL_WEIGHTS names. Every frame, in the order
+    rl_race_env.RaceVecEnv trains it in:
+      1. the leg bookkeeping (race_obs.advance_legs): move on past the
+         estimated plane, freeze D_COMMIT before the opening, set the mode;
+      2. perception, as FinalRacer: detect_window / find_gap, then locate();
+      3. the observation (race_obs.build_obs), the network's mean action, and
+         its scaling to m/s and rad/s (race_obs.raw_to_command): the runtime
+         takes our Action as m/s, it does not scale it;
+      4. FinalRacer's flight-box fence on the velocity, as a safety layer the
+         network never had in training. After the finish: brake and hover.
+    The network sees the measured velocity (state.velocity_ms: the change in
+    position over the last frame), as it did in training.
+    """
+
+    name = "p5_rl_racer"
+
+    def __init__(self, weights=None, record_fpv=True, verbose=True):
+        import race_obs
+        self.ro = race_obs
+        path = weights or os.environ.get("P5_RL_WEIGHTS") or os.path.join(HERE, "weights", "racer.npz")
+        if not os.path.exists(path):
+            raise FileNotFoundError("%s: export a checkpoint first, python tools/export_racer.py "
+                                    "runs/<run>/best.pkl" % path)
+        self.policy_net = race_obs.RacerNet(path)
+        super().__init__(record_fpv=record_fpv, verbose=verbose)
+        if verbose:
+            m = self.policy_net.meta
+            print("[policy] RLRacer: %s (%s training steps, %s images)"
+                  % (path, m.get("steps", "?"), m.get("images", "?")))
+
+    def act(self, obs, state) -> Action:
+        if self.K is None:
+            h, w = obs.depth_m.shape
+            self.K = camera_matrix(w, h)
+        p = np.asarray(state.position_m, float)
+        v = np.asarray(state.velocity_ms, float)
+        yaw, t = float(state.yaw_rad), float(state.t_s)
+
+        # 1. leg bookkeeping and mode, before perception (as in training)
+        mode_was = self.mode
+        leg = self.ro.advance_legs(self, p)
+        if self.mode != mode_was:
+            self.log(state, "%-8s -> %-8s (%s)" % (mode_was, self.mode, leg.name if leg else "-"))
+
+        # 2. perception: FinalRacer's
+        det, seen = None, False
+        if leg is not None and leg.kind == "racing":
+            det = self.detect_window(obs.rgb, obs.depth_m, state)
+        elif leg is not None and leg.kind == "unknown":
+            det = self.find_gap(obs.rgb, obs.depth_m, state)
+        if det is not None:
+            seen = self.locate(det, obs.depth_m, state) is not None
+        self.finder.camera_pose = None
+
+        # 3. the network
+        if leg is None:
+            v_world, yaw_rate = self.brake(state), 0.0             # done: stop and hover
+        else:
+            o = self.ro.build_obs(self, p, v, yaw, seen)
+            v_body, yaw_rate = self.ro.raw_to_command(self.policy_net(o))
+            v_world = body_to_world(v_body, yaw)
+            self.target = self.estimate(self.leg).c.copy()
+
+        # 4. the fence
+        v_world = self.fence(v_world, state)
+        self.shaper.v_prev = np.asarray(v_world, float).copy()     # brake() slows down from here
+        self.t_prev = t
+
+        if self.fpv is not None:
+            self.fpv.add(obs.rgb, obs.depth_m,
+                         mask=None if det is None else det.get("mask"),
+                         points=None if det is None else det.get("corners"),
+                         mode=self.mode)
+        return Action("velocity", "body_flu", world_to_body(v_world, yaw),
+                      yaw_rate_rad_s=float(yaw_rate))
+
+
 class HoverHere(Policy):
     """Zero velocity, camera recorded. Fly it first each session to check the loop."""
 

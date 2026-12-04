@@ -51,7 +51,10 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
 
 WHAT THE NETWORK SEES (OBS_DIM numbers, all things the policy may know on race day)
 -------------------------------------------------------------------------
-    velocity in the body frame / 1.5                                    3
+(built by race_obs.build_obs, which policy.RLRacer uses in flight too)
+    velocity in the body frame / 1.5: MEASURED, the change in position   3
+              over the last frame (zero on a run's first frame), as
+              splat_hitl's runtime measures it, not the true velocity
     position in the flight box, -1..1 (the geofence is fixed, known)    3
     cos, sin of yaw                                                     2
     next leg: estimated opening centre, body frame / 2                  3
@@ -111,13 +114,12 @@ from splat_hitl.gates import PASSED, MISSED, Gate, GateCourse      # noqa: E402
 from splat_hitl.policy import PolicyState                          # noqa: E402
 
 import policy as racer_mod                                          # noqa: E402  FinalRacer
+import race_obs                                                     # noqa: E402  obs / action, shared with RLRacer
+from race_obs import ACT_DIM, KINDS, OBS_DIM                        # noqa: E402,F401  (train_racer imports these)
 from Wrapper import score                                           # noqa: E402  the race's points
 
-OBS_DIM = 27
-ACT_DIM = 4                     # vx, vy, vz (body FLU), yaw rate
 CONTROL_HZ = 15
 SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop ticks every 6
-KINDS = ("racing", "unknown", "finish")
 
 
 @dataclass
@@ -125,28 +127,16 @@ class RewardConfig:
     score_weight: float = 1.0       # x Wrapper.score() points gained
     gate_bonus: float = 20.0        # per window passed
     progress_weight: float = 10.0    # per metre closer to the next true opening
-    crash_penalty: float = -200.0   # board contact, geofence, floor: episode over
+    crash_penalty: float = -300.0   # board contact, geofence, floor: episode over
     miss_penalty: float = -10.0     # crossed a window's plane outside its opening
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing
-    step_penalty: float = -0.02     # per 66.7 ms frame
-
-
-def _peek_estimate(racer, i):
-    """racer.estimate(i) without caching it. estimate() fixes a run-back leg's
-    anchor the first time it is called, so asking early (for the lookahead)
-    would change what FinalRacer later believes."""
-    if i in racer.est:
-        return racer.est[i]
-    saved = dict(racer.est)
-    e = racer.estimate(i)
-    racer.est = saved
-    return e
+    step_penalty: float = -1     # per 66.7 ms frame
 
 
 class RaceVecEnv:
     """n_worlds P5 races in one crazyflow Sim, each on its own random layout."""
 
-    def __init__(self, n_worlds: int = 16, seed: int = 0, perturb: PerturbConfig = PerturbConfig(),
+    def __init__(self, n_worlds: int = 4, seed: int = 0, perturb: PerturbConfig = PerturbConfig(),
                  reward: RewardConfig = RewardConfig(), max_time_s: float = 45.0,
                  depth_width: int = 96, device: str = "cpu", images: str = "mjx",
                  splat_backend: str = "auto", contract: Optional[str] = None):
@@ -184,6 +174,9 @@ class RaceVecEnv:
         self.pts = np.zeros(self.n)                 # Wrapper.score() points so far
         self.dist = np.zeros(self.n)                # to the next true opening
         self.seen = np.zeros(self.n, bool)
+        # velocity as splat_hitl's runtime measures it: the change in position over
+        # the last frame, zero on a run's first frame (not crazyflow's true velocity)
+        self.vel = np.zeros((self.n, 3))
         self._seed = seed
         self.splat = None
         if images == "splat":
@@ -193,11 +186,11 @@ class RaceVecEnv:
 
     # ------------------------------------------------------------------ state
     def _states(self):
+        """Position, MEASURED velocity (self.vel, see __init__) and yaw of every world."""
         st = self.sim.data.states
         p = np.asarray(st.pos[:, 0], float)
-        v = np.asarray(st.vel[:, 0], float)
         yaw = Rotation.from_quat(np.asarray(st.quat[:, 0])).as_euler("xyz")[:, 2]
-        return p, v, yaw
+        return p, self.vel.copy(), yaw
 
     def _policy_state(self, w, p, v, yaw):
         """What Wrapper.py hands a policy: no gate fields."""
@@ -210,6 +203,7 @@ class RaceVecEnv:
         first = mask is None and self.courses[0] is None
         mask = np.ones(self.n, bool) if mask is None else np.asarray(mask, bool)
         self.env.reset(seed=self._seed if first else None, mask=mask)
+        self.vel[mask] = 0.0                             # a run's first frame: nothing measured yet
         if self.splat is not None:                       # the splat follows the new layouts
             for w in np.flatnonzero(mask):
                 self.splat.set_layout(w, self.env.layouts[w])
@@ -255,24 +249,12 @@ class RaceVecEnv:
         for w in np.flatnonzero(mask):
             r = self.racers[w]
             state = self._policy_state(w, p, v, yaw)
-            # the leg bookkeeping act() keeps (crossing the ESTIMATED plane), and the
-            # freeze follow_leg() applies D_COMMIT before the opening
-            while r.next_leg is not None:
-                e = r.estimate(r.leg)
-                a = e.along(p[w])
-                if r.next_leg.kind != "finish" and a > -racer_mod.D_COMMIT:
-                    e.frozen = True
-                if a > 0.02:
-                    r.leg += 1
-                    continue
-                break
-            leg = r.next_leg
+            # the leg bookkeeping act() keeps (crossing the ESTIMATED plane), the
+            # freeze follow_leg() applies D_COMMIT before the opening, and the mode
+            leg = race_obs.advance_legs(r, p[w])
             if leg is None:
-                r.mode = "done"
                 self.seen[w] = False
                 continue
-            e = r.estimate(r.leg)
-            r.mode = "through" if e.frozen else ("approach" if e.hits >= racer_mod.HITS_LOCK else "search")
             # ---- act()'s perception lines, verbatim in effect -------------------
             det = None
             if leg.kind not in ("racing", "unknown"):
@@ -290,34 +272,9 @@ class RaceVecEnv:
 
     # ------------------------------------------------------------------ observation
     def _obs(self, p, v, yaw) -> np.ndarray:
-        out = np.zeros((self.n, OBS_DIM), np.float32)
-        for w in range(self.n):
-            c, s = math.cos(yaw[w]), math.sin(yaw[w])
-
-            def body(x):
-                return np.array([c * x[0] + s * x[1], -s * x[0] + c * x[1], x[2]])
-
-            r = self.racers[w]
-            legs = r.race.legs
-            o = [*(body(v[w]) / 1.5), *((p[w] - self.box_mid) / self.box_half), c, s]
-            i = r.leg
-            if i < len(legs):
-                e = r.estimate(i)
-                leg = legs[i]
-                o += [*np.clip(body(e.c - p[w]) / 2.0, -2, 2), *body(e.n)[:2],
-                      float(np.clip(e.along(p[w]) / 2.0, -2, 2)),
-                      float(e.hits >= racer_mod.HITS_LOCK), float(e.frozen), float(self.seen[w]),
-                      *[float(leg.kind == k) for k in KINDS], float(leg.back)]
-            else:
-                o += [0.0] * 13
-            if i + 1 < len(legs):
-                e2 = _peek_estimate(r, i + 1)
-                o += [*np.clip(body(e2.c - p[w]) / 2.0, -2, 2), *body(e2.n)[:2]]
-            else:
-                o += [0.0] * 5
-            o.append(i / len(legs))
-            out[w] = o
-        return out
+        """Every world's observation (race_obs.build_obs, the one RLRacer builds)."""
+        return np.stack([race_obs.build_obs(self.racers[w], p[w], v[w], yaw[w], self.seen[w])
+                         for w in range(self.n)])
 
     # ------------------------------------------------------------------ the step
     def step(self, actions):
@@ -335,7 +292,9 @@ class RaceVecEnv:
         self.env._mark_unsynced()
         self.t += self.dt
         self.env._sync()
-        p, v, yaw = self._states()
+        p, _, yaw = self._states()
+        self.vel = (p - p0) / self.dt                   # measured, as the runtime does
+        v = self.vel.copy()
 
         # 3. crashes and scoring
         touched = np.asarray(self.sim.contacts("drone:0")).any(axis=-1)
