@@ -626,9 +626,9 @@ def main(argv=None):
                     help="Metres from a board/stand surface where the close-call penalty starts (0: off).")
     ap.add_argument("--slow_penalty", type=float, default=-0.5,
                     help="Per-step penalty when stopped, ramping linearly to 0 at --slow_speed.")
-    ap.add_argument("--detect_bonus", type=float, default=15.0,
-                    help="Per accepted perception detection of the next window (0: off).")
-    ap.add_argument("--detect_cap", type=int, default=10, help="Detections paid per leg.")
+    ap.add_argument("--align_weight", type=float, default=RewardConfig.align_weight,
+                    help="Per frame x cos(angle between the drone's forward axis and the next "
+                         "window's ESTIMATED normal): + facing along it, - facing back (0: off).")
     ap.add_argument("--slow_speed", type=float, default=0.3,
                     help="Measured speed (m/s) under which the slow penalty applies (0: off).")
     ap.add_argument("--stall_s", type=float, default=RewardConfig.stall_s,
@@ -664,7 +664,7 @@ def main(argv=None):
                                      close_call_penalty=a.close_call_penalty,
                                      close_call_padding_m=a.close_call_padding,
                                      slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
-                                     detect_bonus=a.detect_bonus, detect_cap=a.detect_cap,
+                                     align_weight=a.align_weight,
                                      stall_s=a.stall_s, stall_min_m=a.stall_min_m,
                                      stall_penalty=a.stall_penalty), run_dir, resume=a.resume)
     return 0

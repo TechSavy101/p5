@@ -93,6 +93,12 @@ still acts on what it may know on race day.
     every leg of this world's TRUE layout, in race order (N_LEGS):
               opening centre, body frame / 2 (clip +-2)                 3
               direction of flight through it, body frame (x, y)         2
+    the TRUE direction of flight through the leg the racer is flying    2
+              to now (racer.leg: the one the align reward scores),
+              body frame (x, y); zeros once the race is done
+The ESTIMATED normal of that leg (locate()'s, or images="noise"'s) is already in
+the actor's observation (next leg: estimated normal, body x, y), which the
+critic sees too: its x is the cosine the align reward pays.
 
 THE REWARD (RewardConfig; change it in one place and say so)
 ------------------------------------------------------------
@@ -123,10 +129,12 @@ train_racer.py logs per finished episode.
     slow        every frame the MEASURED speed |v| is under slow_speed_ms:
                 slow_penalty x (1 - |v| / slow_speed_ms), the full penalty
                 when stopped, 0 at the threshold, so hovering costs.
-    detect      detect_bonus for every detection of the window being flown to
-                that perception accepts (FinalRacer.locate()), at most
-                detect_cap per leg: it pays for pointing the camera at the
-                next window, not for hovering in front of one.
+    align       every frame, align_weight x cos(angle between the drone's body
+                x axis (forward, the camera's heading) and the ESTIMATED normal
+                of the leg the racer is flying to (racer.leg's estimate after
+                this frame's perception: locate()'s, or images="noise"'s)),
+                horizontal: +align_weight facing along it, -align_weight
+                facing back. 0 once the race is done.
     stall       the episode ends (as a failure, not a time-out) when the drone
                 has gone stall_s without getting stall_min_m closer to the next
                 opening than its best so far; passing a window starts afresh.
@@ -170,9 +178,9 @@ CONTROL_HZ = 15
 NOISE_RANGE_M = 4.0             # images="noise": seen no farther than the depth image reaches
 NOISE_ASPECT = 213.0 / 320.0    # ... in the contract's image (p5_contract.json), FOV policy.FOV_X_DEG
 N_LEGS = 9                      # course_map: 3 gates, the window, its back, 3 gates back, finish
-PRIV_DIM = 3 + 5 * N_LEGS       # critic_obs(): true velocity + the true layout
+PRIV_DIM = 3 + 5 * N_LEGS + 2   # critic_obs(): true velocity, the true layout, the next leg's true normal
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
-REWARD_TERMS = ("score", "gate", "miss", "progress", "detect", "close_call", "slow", "step",
+REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "close_call", "slow", "step",
                 "crash", "finish", "stall")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
@@ -240,8 +248,7 @@ class RewardConfig:
     close_call_padding_m: float = 0.15  # drone centre -> nearest board/stand surface
     slow_penalty: float = -0.5      # per frame when stopped; 0 at slow_speed_ms
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
-    detect_bonus: float = 10.0       # per accepted detection of the next window
-    detect_cap: int = 10             # detections paid per leg
+    align_weight: float = 0.5       # per frame x cos(body x, the next leg's estimated normal)
     stall_s: float = 3.0            # end the episode after this long without getting closer (0: off)
     stall_min_m: float = 0.10       # ... closer, by at least this, than its best to the next opening
     stall_penalty: float = 0.0      # paid when a stall ends the episode
@@ -322,7 +329,6 @@ class RaceVecEnv:
         self.best_d = np.zeros(self.n)              # closest to it so far (stall check)
         self.best_t = np.zeros(self.n)              # when best_d last improved by stall_min_m
         self.seen = np.zeros(self.n, bool)
-        self.detects: List[Dict[int, int]] = [{} for _ in range(self.n)]   # leg -> detections paid
         # every world's solid boxes (plates + stands) in world coordinates, for the
         # close-call penalty (and images="noise"'s contacts): centres (K, 3),
         # rotations (K, 3, 3), half sizes (K, 3)
@@ -364,9 +370,27 @@ class RaceVecEnv:
         rel = cen - p[:, None, :]
         rel_b = np.stack([cs * rel[..., 0] + ss * rel[..., 1], -ss * rel[..., 0] + cs * rel[..., 1], rel[..., 2]], -1)
         nor_b = np.stack([cs * nor[..., 0] + ss * nor[..., 1], -ss * nor[..., 0] + cs * nor[..., 1]], -1)
+        # the leg the racer flies to now (the one the align reward scores): its TRUE normal
+        nxt = np.zeros((self.n, 2))
+        for w in range(self.n):
+            k = self.racers[w].leg
+            if k < len(self.true_legs[w]):
+                nxt[w] = nor_b[w, k]
         out = np.concatenate([body(vel) / 1.5,
-                              np.concatenate([np.clip(rel_b / 2.0, -2, 2), nor_b], -1).reshape(self.n, -1)], 1)
+                              np.concatenate([np.clip(rel_b / 2.0, -2, 2), nor_b], -1).reshape(self.n, -1),
+                              nxt], 1)
         return out.astype(np.float32)
+
+    def _alignment(self, yaw) -> np.ndarray:
+        """(n,) cos of the angle between each drone's body x axis and the ESTIMATED normal
+        of the leg its racer flies to now (horizontal); 0 once the race is done."""
+        out = np.zeros(self.n)
+        for w in range(self.n):
+            r = self.racers[w]
+            if r.leg < len(r.race.legs):
+                nrm = race_obs.peek_estimate(r, r.leg).n      # never creates one
+                out[w] = (math.cos(yaw[w]) * nrm[0] + math.sin(yaw[w]) * nrm[1]) / max(math.hypot(nrm[0], nrm[1]), 1e-9)
+        return out
 
     def _states(self):
         """Position, MEASURED velocity (self.vel, see __init__) and yaw of every world."""
@@ -425,7 +449,6 @@ class RaceVecEnv:
             self.courses[w].next_index = k
             self.racers[w].leg = k
             self.start_gate[w] = k
-            self.detects[w] = {}
             self.ep_terms[w] = 0.0
             self.t[w] = 0.0
             self.pts[w] = score(spec, k)[0]
@@ -438,7 +461,7 @@ class RaceVecEnv:
             self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
             self.last_cmd[w] = (0.0, 0.0, 0.0, p[w, 2])
         self.plant.reset(mask)
-        self._perceive(mask, p, v, yaw, pay=False)
+        self._perceive(mask, p, v, yaw)
         return self._obs(p, v, yaw)
 
     # ------------------------------------------------------------------ random starts
@@ -523,11 +546,9 @@ class RaceVecEnv:
         self.render_s += time.perf_counter() - t0
         return rgb, dep
 
-    def _perceive(self, mask, p, v, yaw, pay=True):
-        """FinalRacer.act()'s perception for the worlds in mask, then its leg bookkeeping.
-        Returns each world's detection bonus (RewardConfig.detect_*); pay=False: none
-        paid or counted (the reset frame, before the policy has acted)."""
-        bonus = np.zeros(self.n)
+    def _perceive(self, mask, p, v, yaw):
+        """FinalRacer.act()'s leg bookkeeping, then its perception, for the worlds in mask:
+        updates the racers' estimates and self.seen."""
         t0 = time.perf_counter()
         # level camera at each drone's position and yaw (see image())
         depth = (self.env.render_depth_all(positions=p, yaws=yaw)
@@ -558,12 +579,6 @@ class RaceVecEnv:
                 seen = None if det is None else r.locate(det, dep, state)
             # -------------------------------------------------------------------
             self.seen[w] = seen is not None
-            if pay and self.seen[w]:
-                paid = self.detects[w].get(r.leg, 0)
-                if paid < self.rcfg.detect_cap:
-                    bonus[w] = self.rcfg.detect_bonus
-                    self.detects[w][r.leg] = paid + 1
-        return bonus
 
     def _noisy_estimate(self, w, r, p, yaw):
         """images="noise": if the racer would look and the opening is in view, set its
@@ -680,7 +695,9 @@ class RaceVecEnv:
         truncated = ~terminated & (self.t >= self.max_time_s)
 
         # 4. perception and the next observation
-        T["detect"] = self._perceive(~terminated, p, v, yaw)    # pays for detections
+        self._perceive(~terminated, p, v, yaw)
+        # facing along the next window's ESTIMATED normal (after this frame's perception)
+        T["align"] = np.where(terminated, 0.0, rc.align_weight * self._alignment(yaw))
         terms = np.stack([T[k] for k in REWARD_TERMS], axis=1)
         reward = terms.sum(axis=1)
         self.ep_terms += terms
