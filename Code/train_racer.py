@@ -77,8 +77,8 @@ from rl_race_env import ACT_DIM, OBS_DIM, REWARD_TERMS, RaceVecEnv, RewardConfig
 # --------------------------------------------------------------------------- #
 @dataclass
 class PPOConfig:
-    worlds: int = 32
-    rollout: int = 256              # steps per world per update (17 s of flight)
+    worlds: int = 16
+    rollout: int = 128              # steps per world per update (17 s of flight)
     total_steps: int = 1_000_000
     lr: float = 3e-4
     gamma: float = 0.99
