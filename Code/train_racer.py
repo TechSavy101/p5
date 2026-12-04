@@ -7,11 +7,18 @@
     python Code/train_racer.py --eval runs/racer/best.pkl       # 16 fresh layouts, deterministic
     python Code/train_racer.py --eval runs/racer/best.pkl --watch   # ... and draw world 0
     python Code/train_racer.py --splat                          # perception sees the splat (GPU)
+    python Code/train_racer.py --noise                          # no images: true layout + noise (fast)
     python Code/train_racer.py --random_start                   # start partway along the course
 
 IMAGES: what FinalRacer's perception is handed (RaceVecEnv's `images`).
   default   depth from MJX ray casting against the MuJoCo boards, --depth-width
             wide, no RGB: fast, any machine.
+  --noise   no images and no finder: the racer's estimates are the world's TRUE layout
+            plus noise, a large offset per board per episode (--noise-pos, --noise-z,
+            --noise-yaw) and jitter per update (--noise-jitter, --noise-jitter-yaw),
+            once the opening is in the camera's field of view (RaceVecEnv images="noise").
+            ~40x an mjx step's speed, so train on it; --eval then flies on mjx unless
+            told otherwise.
   --splat   RGB + depth rendered from the Gaussian splat, each world's boards cut
             out of it and moved to that world's random layout (splat_worlds.py),
             with Wrapper.py's renderer at the contract's size (p5_contract.json).
@@ -27,6 +34,10 @@ what FinalRacer's perception reports, not a memorised course.
 PPO, plainly (Schulman et al. 2017):
   * Gaussian policy with a state-independent log-std; separate actor and critic
     MLPs (tanh);
+  * an asymmetric critic: it sees the actor's observation plus RaceVecEnv.critic_obs(),
+    the TRUE velocity and the world's TRUE layout (training only; the exported
+    policy is the actor, which never sees them). Each input has its own running
+    normalisation;
   * GAE(lambda), clipped surrogate, value loss, a little entropy;
   * running observation normalisation, saved with the weights;
   * time-limit truncation bootstrapped with V(final obs), so running out of
@@ -71,7 +82,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from crazyflow_env import PerturbConfig                     # noqa: E402
-from rl_race_env import ACT_DIM, OBS_DIM, REWARD_TERMS, RaceVecEnv, RewardConfig   # noqa: E402
+from rl_race_env import (ACT_DIM, OBS_DIM, PRIV_DIM, REWARD_TERMS, LayoutNoise,   # noqa: E402
+                         RaceVecEnv, RewardConfig)
 
 
 # --------------------------------------------------------------------------- #
@@ -94,7 +106,12 @@ class PPOConfig:
     seed: int = 0
     max_time_s: float = 20.0
     depth_width: int = 96
-    images: str = "mjx"             # "mjx" or "splat": see IMAGES above
+    images: str = "mjx"             # "mjx", "splat" or "noise": see IMAGES above
+    noise_pos_m: float = LayoutNoise.pos_m          # images="noise" (rl_race_env.LayoutNoise)
+    noise_z_m: float = LayoutNoise.z_m
+    noise_yaw_deg: float = LayoutNoise.yaw_deg
+    noise_jitter_m: float = LayoutNoise.jitter_m
+    noise_jitter_yaw_deg: float = LayoutNoise.jitter_yaw_deg
     splat_backend: str = "auto"
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
@@ -149,8 +166,13 @@ class ActorCritic(nn.Module):
         self.critic = MLP(self.hidden, 1, 1.0)
         self.log_std = self.param("log_std", lambda k: jnp.full((ACT_DIM,), self.init_log_std))
 
-    def __call__(self, x):
-        return self.actor(x), self.log_std, self.critic(x)[..., 0]
+    def __call__(self, x, priv):
+        """x: the actor's observation; priv: the critic's privileged inputs (critic_obs())."""
+        return self.actor(x), self.log_std, self.critic(jnp.concatenate([x, priv], -1))[..., 0]
+
+    def policy(self, x):
+        """The actor alone: the mean action from the observation."""
+        return self.actor(x)
 
 
 def gauss_logp(a, mu, log_std):
@@ -164,30 +186,30 @@ class PPO:
         self.net = ActorCritic(tuple(cfg.hidden), cfg.init_log_std)
         self.key = jax.random.PRNGKey(cfg.seed)
         self.key, k = jax.random.split(self.key)
-        self.params = self.net.init(k, jnp.zeros((1, OBS_DIM)))
+        self.params = self.net.init(k, jnp.zeros((1, OBS_DIM)), jnp.zeros((1, PRIV_DIM)))
         self.tx = optax.chain(optax.clip_by_global_norm(cfg.max_grad_norm), optax.adam(cfg.lr, eps=1e-5))
         self.opt = self.tx.init(self.params)
         self.obs_rms = RunningMeanStd(OBS_DIM)
+        self.priv_rms = RunningMeanStd(PRIV_DIM)        # the critic's privileged inputs
 
         net, c = self.net, cfg
 
         @jax.jit
-        def act(params, obs, key):
-            mu, log_std, v = net.apply(params, obs)
+        def act(params, obs, priv, key):
+            mu, log_std, v = net.apply(params, obs, priv)
             a = mu + jnp.exp(log_std) * jax.random.normal(key, mu.shape)
             return a, gauss_logp(a, mu, log_std), v
 
         @jax.jit
         def act_mean(params, obs):
-            mu, _, _ = net.apply(params, obs)
-            return mu
+            return net.apply(params, obs, method=ActorCritic.policy)
 
         @jax.jit
-        def value(params, obs):
-            return net.apply(params, obs)[2]
+        def value(params, obs, priv):
+            return net.apply(params, obs, priv)[2]
 
         def loss_fn(params, b):
-            mu, log_std, v = net.apply(params, b["obs"])
+            mu, log_std, v = net.apply(params, b["obs"], b["priv"])
             logp = gauss_logp(b["act"], mu, log_std)
             ratio = jnp.exp(logp - b["logp"])
             adv = (b["adv"] - b["adv"].mean()) / (b["adv"].std() + 1e-8)
@@ -211,34 +233,41 @@ class PPO:
     def save(self, path, extra=None):
         with open(path, "wb") as fh:
             pickle.dump({"params": jax.device_get(self.params), "opt": jax.device_get(self.opt),
-                         "obs_rms": self.obs_rms.state(), "cfg": asdict(self.cfg),
-                         "obs_dim": OBS_DIM, "act_dim": ACT_DIM, **(extra or {})}, fh)
+                         "obs_rms": self.obs_rms.state(), "priv_rms": self.priv_rms.state(),
+                         "cfg": asdict(self.cfg), "obs_dim": OBS_DIM, "act_dim": ACT_DIM,
+                         "priv_dim": PRIV_DIM, **(extra or {})}, fh)
 
     def load(self, path):
         with open(path, "rb") as fh:
             d = pickle.load(fh)
-        if d.get("obs_dim") != OBS_DIM or d.get("act_dim") != ACT_DIM:
-            raise ValueError("%s was trained with obs %s / act %s, this code has %d / %d"
-                             % (path, d.get("obs_dim"), d.get("act_dim"), OBS_DIM, ACT_DIM))
+        if d.get("obs_dim") != OBS_DIM or d.get("act_dim") != ACT_DIM or d.get("priv_dim") != PRIV_DIM:
+            raise ValueError("%s was trained with obs %s / act %s / critic extra %s, this code has "
+                             "%d / %d / %d" % (path, d.get("obs_dim"), d.get("act_dim"), d.get("priv_dim"),
+                                               OBS_DIM, ACT_DIM, PRIV_DIM))
         self.params, self.opt = d["params"], d["opt"]
         self.obs_rms.load(d["obs_rms"])
+        self.priv_rms.load(d["priv_rms"])
         return d
 
     # -- acting ---------------------------------------------------------------
-    def act(self, obs, deterministic=False):
+    def act(self, obs, priv=None, deterministic=False):
+        """Sampled actions, their log-probs and values (priv: critic_obs(), needed unless
+        deterministic); deterministic: the mean action only, from obs alone."""
         x = jnp.asarray(self.obs_rms.norm(obs))
         if deterministic:
             return np.asarray(self._act_mean(self.params, x)), None, None
         self.key, k = jax.random.split(self.key)
-        a, logp, v = self._act(self.params, x, k)
+        a, logp, v = self._act(self.params, x, jnp.asarray(self.priv_rms.norm(priv)), k)
         return np.asarray(a), np.asarray(logp), np.asarray(v)
 
-    def value(self, obs):
-        return np.asarray(self._value(self.params, jnp.asarray(self.obs_rms.norm(obs))))
+    def value(self, obs, priv):
+        return np.asarray(self._value(self.params, jnp.asarray(self.obs_rms.norm(obs)),
+                                      jnp.asarray(self.priv_rms.norm(priv))))
 
     # -- learning --------------------------------------------------------------
     def learn(self, buf):
-        """buf: obs (T, N, D) normalised, act, logp, val, rew, done (T, N), last_val (N)."""
+        """buf: obs (T, N, D) and priv (T, N, PRIV_DIM) normalised, act, logp, val, rew,
+        done (T, N), last_val (N)."""
         c = self.cfg
         T, N = buf["rew"].shape
         adv = np.zeros((T, N), np.float32)
@@ -250,7 +279,8 @@ class PPO:
             last = delta + c.gamma * c.lam * nonterm * last
             adv[t] = last
         ret = adv + buf["val"]
-        flat = {"obs": buf["obs"].reshape(T * N, -1), "act": buf["act"].reshape(T * N, -1),
+        flat = {"obs": buf["obs"].reshape(T * N, -1), "priv": buf["priv"].reshape(T * N, -1),
+                "act": buf["act"].reshape(T * N, -1),
                 "logp": buf["logp"].reshape(-1), "adv": adv.reshape(-1), "ret": ret.reshape(-1)}
         idx = np.arange(T * N)
         mb = (T * N) // c.minibatches
@@ -270,7 +300,10 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
     return RaceVecEnv(n_worlds=cfg.worlds, seed=cfg.seed if seed is None else seed, perturb=perturb,
                       reward=reward, max_time_s=cfg.max_time_s, depth_width=cfg.depth_width,
                       images=cfg.images, splat_backend=cfg.splat_backend,
-                      random_start=cfg.random_start, random_start_prob=cfg.random_start_prob)
+                      random_start=cfg.random_start, random_start_prob=cfg.random_start_prob,
+                      noise=LayoutNoise(pos_m=cfg.noise_pos_m, z_m=cfg.noise_z_m, yaw_deg=cfg.noise_yaw_deg,
+                                        jitter_m=cfg.noise_jitter_m,
+                                        jitter_yaw_deg=cfg.noise_jitter_yaw_deg))
 
 
 def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir: str, resume=None):
@@ -283,9 +316,12 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
         print("resumed %s at %d steps" % (resume, done_steps))
     env = make_env(cfg, perturb, reward)
     print(env.splat.describe() if env.splat is not None
+          else "no images: true layout + noise %s" % (env.noise,) if env.noise is not None
           else "mjx images: depth only, %d px wide" % cfg.depth_width)
     obs = env.reset()
+    priv = env.critic_obs()
     agent.obs_rms.update(obs)
+    agent.priv_rms.update(priv)
     T, N = cfg.rollout, cfg.worlds
     ep_ret = np.zeros(N)
     best = -np.inf
@@ -312,18 +348,20 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
         while done_steps < cfg.total_steps:
             t0 = time.time()
             buf = {k: np.zeros((T, N) + s, np.float32) for k, s in
-                   (("obs", (OBS_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
+                   (("obs", (OBS_DIM,)), ("priv", (PRIV_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
                     ("rew", ()), ("done", ()))}
             n_ep = 0
             for t in range(T):
-                a, logp, v = agent.act(obs)
+                a, logp, v = agent.act(obs, priv)
                 buf["obs"][t] = agent.obs_rms.norm(obs)
+                buf["priv"][t] = agent.priv_rms.norm(priv)
                 buf["act"][t], buf["logp"][t], buf["val"][t] = a, logp, v
                 obs2, r, term, trunc, info = env.step(a)
                 ep_ret += r                             # the episode's own reward, in points
                 r = r.astype(np.float32) * cfg.reward_scale
                 if trunc.any():                         # bootstrap time-outs: not a failure
-                    r[trunc] += cfg.gamma * agent.value(info["final_obs"][trunc])
+                    r[trunc] += cfg.gamma * agent.value(info["final_obs"][trunc],
+                                                        info["final_critic_obs"][trunc])
                 buf["rew"][t] = r
                 buf["done"][t] = (term | trunc).astype(np.float32)
                 for w in np.flatnonzero(term | trunc):
@@ -336,9 +374,10 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                                    info["reward_terms"][w].copy(), bool(info["stalled"][w])))
                     ep_ret[w] = 0.0
                     n_ep += 1
-                obs = obs2
+                obs, priv = obs2, info["critic_obs"]
                 agent.obs_rms.update(obs)
-            buf["last_val"] = agent.value(obs)
+                agent.priv_rms.update(priv)
+            buf["last_val"] = agent.value(obs, priv)
             stats = agent.learn(buf)
             done_steps += T * N
             update += 1
@@ -450,10 +489,14 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
         cfg.max_time_s = max_time_s
     if images:
         cfg.images = images
+    elif cfg.images == "noise":
+        cfg.images = "mjx"          # trained without images: evaluate on real perception
+        print("trained on the noisy true layout: evaluating with mjx images (--noise to keep it)")
     if splat_backend:
         cfg.splat_backend = splat_backend
     env = make_env(cfg, PerturbConfig(), RewardConfig(stall_s=0.0))   # the real race: no stall stop
-    print("images: %s" % (env.splat.describe() if env.splat is not None else "mjx"))
+    print("images: %s" % (env.splat.describe() if env.splat is not None
+                          else "noise" if env.noise is not None else "mjx"))
     obs = env.reset()
     over = np.zeros(worlds, bool)
     result = [None] * worlds
@@ -556,6 +599,18 @@ def main(argv=None):
                    help="perception sees the splat, boards moved per world (see IMAGES)")
     g.add_argument("--mjx", action="store_true",
                    help="perception sees MJX depth (the default; for --eval of a --splat run)")
+    g.add_argument("--noise", action="store_true",
+                   help="no images: the racer's estimates are the true layout plus noise (see IMAGES)")
+    ap.add_argument("--noise-pos", type=float, default=LayoutNoise.pos_m,
+                    help="--noise: per-episode offset of each board's centre, sd per horizontal axis (m)")
+    ap.add_argument("--noise-z", type=float, default=LayoutNoise.z_m,
+                    help="--noise: ... vertical sd (m)")
+    ap.add_argument("--noise-yaw", type=float, default=LayoutNoise.yaw_deg,
+                    help="--noise: ... of each board's facing, sd (deg)")
+    ap.add_argument("--noise-jitter", type=float, default=LayoutNoise.jitter_m,
+                    help="--noise: per-update noise on the centre, sd per axis (m)")
+    ap.add_argument("--noise-jitter-yaw", type=float, default=LayoutNoise.jitter_yaw_deg,
+                    help="--noise: per-update noise on the facing, sd (deg)")
     ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
@@ -584,7 +639,7 @@ def main(argv=None):
     ap.add_argument("--stall_penalty", type=float, default=RewardConfig.stall_penalty,
                     help="Paid when a stall ends the episode.")
     a = ap.parse_args(argv)
-    images = "splat" if a.splat else ("mjx" if a.mjx else None)
+    images = "splat" if a.splat else ("mjx" if a.mjx else ("noise" if a.noise else None))
     if a.eval:
         evaluate(a.eval, worlds=a.worlds, watch=a.watch, images=images,
                  splat_backend=a.splat_backend, video=a.video, view_world=a.view,
@@ -594,7 +649,9 @@ def main(argv=None):
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
                     splat_backend=a.splat_backend or "auto",
                     random_start=a.random_start, random_start_prob=a.random_start_prob,
-                    init_log_std=a.init_log_std)
+                    init_log_std=a.init_log_std,
+                    noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
+                    noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw)
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"

@@ -533,6 +533,9 @@ class P5CourseEnv:
         self.sim = Sim(n_worlds=self.n_worlds, n_drones=1, control=control,
                        freq=sim_freq, state_freq=state_freq, device=device,
                        xml_path=_P(xml_path), **sim_kwargs)
+        # False: the boards are never moved in MJX (no rendering, no MJX contacts); the
+        # layouts still hold where they are. RaceVecEnv(images="noise") turns it off.
+        self.mjx_boards = True
         self.mocap_id = {n: int(self.sim.mj_model.body("board:%s" % n).mocapid[0]) for n in self.boards}
         self.layouts: List[Optional[WorldLayout]] = [None] * self.n_worlds
 
@@ -641,7 +644,8 @@ class P5CourseEnv:
         for w in np.flatnonzero(mask):
             self.layouts[w] = self._sample_world()
         self.sim.reset(mask=jnp.asarray(mask))
-        self._write_mocap()
+        if self.mjx_boards:
+            self._write_mocap()
         self._place_drones(mask)
 
     def _write_mocap(self):

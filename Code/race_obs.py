@@ -19,6 +19,9 @@ THE OBSERVATION (OBS_DIM numbers)
               kind one-hot (racing, unknown, finish), run back          4
     the leg after: estimated centre (body / 2) and normal (body x, y)   5
     progress: legs done / legs                                          1
+    the last ACTION_HISTORY actions sent, newest first                  4 x ACTION_HISTORY
+              (the network's raw output clipped to [-1, 1]; zeros
+              before a run's first actions)
 Velocity is MEASURED, as splat_hitl's runtime measures it: the change in
 position over the last frame (zero on a run's first frame), not the true
 velocity of the simulator.
@@ -35,8 +38,10 @@ import math
 
 import numpy as np
 
-OBS_DIM = 27
 ACT_DIM = 4                                     # vx, vy, vz (body FLU), yaw rate
+ACTION_HISTORY = 2                              # past actions in the observation: the hover
+                                                # loop lags ~0.25 s, about 4 frames at 15 Hz
+OBS_DIM = 27 + ACT_DIM * ACTION_HISTORY
 KINDS = ("racing", "unknown", "finish")
 BOX_MIN = np.array([-0.50, -1.20, 0.10])        # the drone's flight box (geofence), m
 BOX_MAX = np.array([5.25, 1.20, 1.80])
@@ -91,11 +96,13 @@ def advance_legs(racer, p):
     return leg
 
 
-def build_obs(racer, p, v, yaw, seen) -> np.ndarray:
+def build_obs(racer, p, v, yaw, seen, past_actions=None) -> np.ndarray:
     """One world's observation (OBS_DIM,) from the racer's estimates.
 
     p, v: position (m) and measured velocity (m/s), world; yaw: rad;
-    seen: whether perception gave an accepted detection this frame."""
+    seen: whether perception gave an accepted detection this frame;
+    past_actions: (ACTION_HISTORY, ACT_DIM), the last actions sent, newest first
+    (an ActionHistory's .past); None: zeros, as before a run's first action."""
     rm = _racer_mod()
     c, s = math.cos(yaw), math.sin(yaw)
 
@@ -120,7 +127,37 @@ def build_obs(racer, p, v, yaw, seen) -> np.ndarray:
     else:
         o += [0.0] * 5
     o.append(i / len(legs))
+    if past_actions is None:
+        o += [0.0] * (ACT_DIM * ACTION_HISTORY)
+    else:
+        o += [float(x) for x in np.asarray(past_actions, float).reshape(ACT_DIM * ACTION_HISTORY)]
     return np.asarray(o, np.float32)
+
+
+class ActionHistory:
+    """The last ACTION_HISTORY actions of n runs, newest first, as build_obs takes them.
+
+    push() stores what was SENT: the network's output clipped to [-1, 1], the
+    numbers raw_to_command() and WrapperCommander scale."""
+
+    def __init__(self, n=1):
+        self.buf = np.zeros((n, ACTION_HISTORY, ACT_DIM))
+
+    def reset(self, mask=None):
+        if mask is None:
+            self.buf[:] = 0.0
+        else:
+            self.buf[np.asarray(mask, bool)] = 0.0
+
+    def push(self, actions):
+        a = np.clip(np.asarray(actions, float).reshape(-1, ACT_DIM), -1.0, 1.0)
+        self.buf[:, 1:] = self.buf[:, :-1]
+        self.buf[:, 0] = a
+
+    @property
+    def past(self):
+        """(n, ACTION_HISTORY, ACT_DIM); [0] for a single run."""
+        return self.buf
 
 
 def raw_to_command(raw):

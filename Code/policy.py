@@ -788,7 +788,8 @@ class RLRacer(FinalRacer):
       1. the leg bookkeeping (race_obs.advance_legs): move on past the
          estimated plane, freeze D_COMMIT before the opening, set the mode;
       2. perception, as FinalRacer: detect_window / find_gap, then locate();
-      3. the observation (race_obs.build_obs), the network's mean action, and
+      3. the observation (race_obs.build_obs, with the last two actions the
+         network sent), the network's mean action, and
          its scaling to m/s and rad/s (race_obs.raw_to_command): the runtime
          takes our Action as m/s, it does not scale it;
       4. FinalRacer's flight-box fence on the velocity, as a safety layer the
@@ -807,11 +808,17 @@ class RLRacer(FinalRacer):
             raise FileNotFoundError("%s: export a checkpoint first, python tools/export_racer.py "
                                     "runs/<run>/best.pkl" % path)
         self.policy_net = race_obs.RacerNet(path)
+        self.history = race_obs.ActionHistory(1)    # the last actions, in the observation
         super().__init__(record_fpv=record_fpv, verbose=verbose)
         if verbose:
             m = self.policy_net.meta
             print("[policy] RLRacer: %s (%s training steps, %s images)"
                   % (path, m.get("steps", "?"), m.get("images", "?")))
+
+    def reset(self):
+        super().reset()
+        if hasattr(self, "history"):        # FinalRacer.__init__ calls reset() before it exists
+            self.history.reset()
 
     def act(self, obs, state) -> Action:
         if self.K is None:
@@ -841,8 +848,10 @@ class RLRacer(FinalRacer):
         if leg is None:
             v_world, yaw_rate = self.brake(state), 0.0             # done: stop and hover
         else:
-            o = self.ro.build_obs(self, p, v, yaw, seen)
-            v_body, yaw_rate = self.ro.raw_to_command(self.policy_net(o))
+            o = self.ro.build_obs(self, p, v, yaw, seen, self.history.past[0])
+            raw = self.policy_net(o)
+            self.history.push(raw)                                 # seen next frame, as in training
+            v_body, yaw_rate = self.ro.raw_to_command(raw)
             v_world = body_to_world(v_body, yaw)
             self.target = self.estimate(self.leg).c.copy()
 

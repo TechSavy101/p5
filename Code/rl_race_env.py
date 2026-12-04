@@ -5,6 +5,7 @@
     env = RaceVecEnv(n_worlds=16, seed=0)
     obs = env.reset()                                   # (n_worlds, OBS_DIM)
     obs, reward, terminated, truncated, info = env.step(actions)   # actions (n_worlds, 4) in [-1, 1]
+    cobs = env.critic_obs()                             # (n_worlds, PRIV_DIM): the critic's extra inputs
 
 Worlds that end are reset automatically, onto a NEW random layout: every
 episode flies a course nobody has flown before. `info["final_obs"]` holds
@@ -40,7 +41,20 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
               pitch: what the policy assumes in flight);
      "splat"  RGB + depth from the Gaussian splat with this world's boards moved
               to its layout (splat_worlds.py), rendered as Wrapper.py renders,
-              at the contract's size (p5_contract.json: 320 x 213).
+              at the contract's size (p5_contract.json: 320 x 213);
+     "noise"  NO image and no finder: the racer's estimates come from the
+              world's TRUE layout plus noise (LayoutNoise). Each board gets one
+              large random offset per episode (centre and yaw, shared by its
+              front and back legs) and each update a little jitter on top. An
+              opening counts as seen when its true centre is in the camera's
+              field of view (level camera, the contract's FOV and aspect),
+              within NOISE_RANGE_M, ahead of its plane, and the racer would
+              look (not frozen, farther than NO_DETECT_RANGE). Until a leg is
+              first seen the racer keeps its prior (the training map), as in
+              flight. Seen frames count as hits, so locked / frozen / seen mean
+              what they do on race day. MJX is skipped entirely (contacts come
+              from the boxes, _touching()): ~40x an "mjx" step's speed. Train
+              on it, evaluate on "mjx" or "splat".
    The result is the racer's estimate of
    each window, the world points locate() folds in, and that is what the
    network sees.
@@ -66,8 +80,19 @@ WHAT THE NETWORK SEES (OBS_DIM numbers, all things the policy may know on race d
               kind one-hot (racing, unknown, finish), run back          4
     the leg after: estimated centre (body / 2) and normal (body x, y)   5
     progress: legs done / legs                                          1
-The world's TRUE layout (course_spec) is used only for the reward, never as
-an input. Neither are the gate fields of state, which Wrapper.py hides.
+    the last two actions sent (raw, clipped to [-1, 1]), newest first   8
+The world's TRUE layout (course_spec) is never an input to the policy. Neither
+are the gate fields of state, which Wrapper.py hides.
+
+WHAT ONLY THE CRITIC SEES (critic_obs(), PRIV_DIM numbers)
+----------------------------------------------------------
+Training-only privileged inputs (an asymmetric actor-critic, as in "Learning to
+Fly in Seconds"): the value function is learned from the truth, the policy
+still acts on what it may know on race day.
+    TRUE velocity (the simulator's), body frame / 1.5                   3
+    every leg of this world's TRUE layout, in race order (N_LEGS):
+              opening centre, body frame / 2 (clip +-2)                 3
+              direction of flight through it, body frame (x, y)         2
 
 THE REWARD (RewardConfig; change it in one place and say so)
 ------------------------------------------------------------
@@ -142,6 +167,10 @@ from race_obs import ACT_DIM, KINDS, OBS_DIM                        # noqa: E402
 from Wrapper import score                                           # noqa: E402  the race's points
 
 CONTROL_HZ = 15
+NOISE_RANGE_M = 4.0             # images="noise": seen no farther than the depth image reaches
+NOISE_ASPECT = 213.0 / 320.0    # ... in the contract's image (p5_contract.json), FOV policy.FOV_X_DEG
+N_LEGS = 9                      # course_map: 3 gates, the window, its back, 3 gates back, finish
+PRIV_DIM = 3 + 5 * N_LEGS       # critic_obs(): true velocity + the true layout
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "detect", "close_call", "slow", "step",
                 "crash", "finish", "stall")
@@ -156,6 +185,46 @@ START_YAW_JITTER_DEG = 10.0     # +- on the yaw that faces the next window
 START_TRIES = 50                # samples before falling back on the layout's start
 LOOK_BEYOND_M = 1.0             # face a point this far past the next window (flyby's rule)
 SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop ticks every 6
+
+
+@dataclass
+class LayoutNoise:
+    """images="noise": how far the racer's estimates are from the true layout."""
+    # defaults: a median estimate error of ~10 cm, as MJX perception gives on the same flights
+    pos_m: float = 0.08             # per-episode offset of each board's centre, sd per horizontal axis
+    z_m: float = 0.04               # ... vertical sd
+    yaw_deg: float = 4.0            # ... of its facing, sd
+    jitter_m: float = 0.02          # per-update noise on the centre, sd per axis
+    jitter_yaw_deg: float = 1.5     # ... on the facing, sd
+
+
+def world_boxes(env, w):
+    """World w's boards and stands as world-frame boxes: centres (K, 3), rotations
+    (K, 3, 3), half sizes (K, 3). Ground truth: reward and contacts only."""
+    cs, Rs, hss = [], [], []
+    for name, (o, R) in env.layouts[w].poses.items():
+        board = env.boards[name]
+        for c, hs in board.boxes + board.stands:
+            cs.append(o + R @ c)
+            Rs.append(R)
+            hss.append(hs)
+    return np.array(cs), np.array(Rs), np.array(hss)
+
+
+def box_clearance(p, cs, Rs, hss) -> float:
+    """Distance from point p to the nearest box surface (negative inside one)."""
+    local = np.einsum("kji,kj->ki", Rs, np.asarray(p, float) - cs)    # R^T (p - c), each box's frame
+    q = np.abs(local) - hss
+    outside = np.linalg.norm(np.maximum(q, 0.0), axis=1)
+    inside = np.minimum(q.max(axis=1), 0.0)
+    return float(np.min(outside + inside))
+
+
+def _turn(n, a):
+    """Horizontal unit vector n turned by a rad about z."""
+    c, s = math.cos(a), math.sin(a)
+    v = np.array([c * n[0] - s * n[1], s * n[0] + c * n[1], 0.0])
+    return v / max(np.linalg.norm(v), 1e-9)
 
 
 @dataclass
@@ -184,7 +253,8 @@ class RaceVecEnv:
                  reward: RewardConfig = RewardConfig(), max_time_s: float = 20.0,
                  depth_width: int = 96, device: str = "cpu", images: str = "mjx",
                  splat_backend: str = "auto", contract: Optional[str] = None,
-                 random_start: bool = False, random_start_prob: float = 1.0):
+                 random_start: bool = False, random_start_prob: float = 1.0,
+                 noise: LayoutNoise = LayoutNoise()):
         """images: what perception is handed.
              "mjx"    depth from MJX ray casting against the MuJoCo boards, depth_width
                       wide; no RGB (crazyflow_env.render_depth_all).
@@ -192,6 +262,8 @@ class RaceVecEnv:
                       boards moved to its layout (splat_worlds.py), at the contract's
                       size, with Wrapper.py's renderer: splat_backend gpu (gsplat),
                       cpu (numpy, slow) or auto.
+             "noise"  no images: the true layout plus noise (see the module
+                      docstring and `noise`); depth_width is unused.
         random_start: with probability random_start_prob, an episode starts at rest at
             a random point of the world's reference path (P5CourseEnv.reference_paths,
             the trajectory crazyflow_env draws), facing the next window, instead of at
@@ -200,8 +272,8 @@ class RaceVecEnv:
             paid for them. info["start_gate"] / info["start_points"]: the legs and points
             credited at each episode's start (0 from the layout's start).
         """
-        if images not in ("mjx", "splat"):
-            raise ValueError("images %r: mjx or splat" % images)
+        if images not in ("mjx", "splat", "noise"):
+            raise ValueError("images %r: mjx, splat or noise" % images)
         self.images = images
         self.n = int(n_worlds)
         self.rcfg = reward
@@ -220,6 +292,28 @@ class RaceVecEnv:
         self.box_half = 0.5 * (ce.BOX_MAX - ce.BOX_MIN)
         # one FinalRacer per world, used for its perception only (see the module docstring)
         self.racers = [racer_mod.FinalRacer(record_fpv=False, verbose=False) for _ in range(self.n)]
+        # the drone's collision shape (its one colliding geom: a sphere), for contacts
+        # without MJX in images="noise"
+        mj = self.sim.mj_model
+        b = mj.body("drone:0").id
+        g = next(g for g in range(mj.body_geomadr[b], mj.body_geomadr[b] + mj.body_geomnum[b])
+                 if mj.geom_contype[g] or mj.geom_conaffinity[g])
+        self.drone_r = float(mj.geom_size[g][0])
+        self.drone_off = np.array(mj.geom_pos[g], float)        # body frame
+        self.noise = noise if images == "noise" else None
+        self.noise_rng = np.random.default_rng(seed + 104729)
+        self.board_off: List[Dict[str, tuple]] = [{} for _ in range(self.n)]   # board -> (dc, dyaw)
+        self.tan_x = math.tan(math.radians(racer_mod.FOV_X_DEG) / 2)
+        self.tan_y = self.tan_x * NOISE_ASPECT
+        if self.noise is not None:
+            # no images and no MJX contacts: the boards need not exist in MJX at all.
+            # Touching a board is the drone's sphere reaching one of the layout's boxes
+            # (_touching), the same test MJX's sphere-box collision makes (checked: the
+            # same contacts on 9600 frames of random flight)
+            self.env.mjx_boards = False
+        self.true_legs: List[Optional[list]] = [None] * self.n     # this world's legs (reward, critic)
+        self.history = race_obs.ActionHistory(self.n)              # the last actions, in the obs
+        self.cobs = np.zeros((self.n, PRIV_DIM), np.float32)       # critic_obs(), as of the last obs
         self.courses: List[Optional[GateCourse]] = [None] * self.n
         self.specs: List[Optional[dict]] = [None] * self.n
         self.t = np.zeros(self.n)
@@ -230,7 +324,8 @@ class RaceVecEnv:
         self.seen = np.zeros(self.n, bool)
         self.detects: List[Dict[int, int]] = [{} for _ in range(self.n)]   # leg -> detections paid
         # every world's solid boxes (plates + stands) in world coordinates, for the
-        # close-call penalty: centres (K, 3), rotations (K, 3, 3), half sizes (K, 3)
+        # close-call penalty (and images="noise"'s contacts): centres (K, 3),
+        # rotations (K, 3, 3), half sizes (K, 3)
         self.obstacles: List[Optional[tuple]] = [None] * self.n
         self.clearance = np.full(self.n, np.inf)    # drone centre -> nearest box surface
         # velocity as splat_hitl's runtime measures it: the change in position over
@@ -251,6 +346,28 @@ class RaceVecEnv:
         self.render_s = 0.0                         # time spent making images, for logs
 
     # ------------------------------------------------------------------ state
+    def critic_obs(self) -> np.ndarray:
+        """(n_worlds, PRIV_DIM): the critic's privileged inputs for the observation the last
+        reset() / step() returned (see the module docstring). Never a policy input."""
+        return self.cobs.copy()
+
+    def _critic_obs(self, p, yaw) -> np.ndarray:
+        vel = np.asarray(self.sim.data.states.vel[:, 0], float)       # the TRUE velocity
+        c, s = np.cos(yaw), np.sin(yaw)
+
+        def body(x):                                                # (n, ..., 3) world -> body
+            return np.stack([c * x[..., 0] + s * x[..., 1], -s * x[..., 0] + c * x[..., 1], x[..., 2]], -1)
+
+        cen = np.stack([[l.centre for l in self.true_legs[w]] for w in range(self.n)])   # (n, L, 3)
+        nor = np.stack([[l.normal for l in self.true_legs[w]] for w in range(self.n)])
+        cs, ss = c[:, None], s[:, None]
+        rel = cen - p[:, None, :]
+        rel_b = np.stack([cs * rel[..., 0] + ss * rel[..., 1], -ss * rel[..., 0] + cs * rel[..., 1], rel[..., 2]], -1)
+        nor_b = np.stack([cs * nor[..., 0] + ss * nor[..., 1], -ss * nor[..., 0] + cs * nor[..., 1]], -1)
+        out = np.concatenate([body(vel) / 1.5,
+                              np.concatenate([np.clip(rel_b / 2.0, -2, 2), nor_b], -1).reshape(self.n, -1)], 1)
+        return out.astype(np.float32)
+
     def _states(self):
         """Position, MEASURED velocity (self.vel, see __init__) and yaw of every world."""
         st = self.sim.data.states
@@ -270,6 +387,7 @@ class RaceVecEnv:
         mask = np.ones(self.n, bool) if mask is None else np.asarray(mask, bool)
         self.env.reset(seed=self._seed if first else None, mask=mask)
         self.vel[mask] = 0.0                             # a run's first frame: nothing measured yet
+        self.history.reset(mask)                         # ... and no action sent yet
         if self.splat is not None:                       # the splat follows the new layouts
             for w in np.flatnonzero(mask):
                 self.splat.set_layout(w, self.env.layouts[w])
@@ -289,6 +407,16 @@ class RaceVecEnv:
         for w in np.flatnonzero(mask):
             spec = self.env.course_spec(w)
             self.specs[w] = spec
+            self.true_legs[w] = self.env.world_race(w).legs
+            if self.noise is not None:                     # this episode's error, per board
+                nz = self.noise
+                self.board_off[w] = {
+                    l.name.replace("_back", ""): (
+                        self.noise_rng.normal(0.0, 1.0, 3) * np.array([nz.pos_m, nz.pos_m, nz.z_m]),
+                        math.radians(self.noise_rng.normal(0.0, nz.yaw_deg)))
+                    for l in self.true_legs[w] if l.kind != "finish"}
+            if len(self.true_legs[w]) != N_LEGS:
+                raise ValueError("world %d has %d legs, PRIV_DIM assumes %d" % (w, len(self.true_legs[w]), N_LEGS))
             self.courses[w] = GateCourse([Gate.from_dict(g) for g in spec["gates"]])
             self.racers[w].reset()
             k = starts[w][2] if w in starts else 0
@@ -361,25 +489,21 @@ class RaceVecEnv:
 
     # ------------------------------------------------------------------ obstacles (reward only)
     def _world_boxes(self, w):
-        """World w's boards and stands as world-frame boxes (centres, rotations, half sizes).
-        Ground truth: for the close-call reward only, never an input."""
-        cs, Rs, hss = [], [], []
-        for name, (o, R) in self.env.layouts[w].poses.items():
-            board = self.env.boards[name]
-            for c, hs in board.boxes + board.stands:
-                cs.append(o + R @ c)
-                Rs.append(R)
-                hss.append(hs)
-        return np.array(cs), np.array(Rs), np.array(hss)
+        """World w's boards and stands as world-frame boxes (centres, rotations, half sizes,
+        owner). Ground truth: for the close-call reward and the perception model's
+        occlusion test only, never an input."""
+        return world_boxes(self.env, w)
+
+    def _touching(self, p) -> np.ndarray:
+        """(n,) bool: the drone's collision sphere overlaps a board or stand box of its
+        world (images="noise"; MJX's own contacts otherwise)."""
+        R = Rotation.from_quat(np.asarray(self.sim.data.states.quat[:, 0])).as_matrix()
+        centre = p + R @ self.drone_off
+        return np.array([self._clearance(w, centre[w]) < self.drone_r for w in range(self.n)])
 
     def _clearance(self, w, p):
         """Distance from point p to the nearest of world w's boxes (negative inside one)."""
-        cs, Rs, hss = self.obstacles[w]
-        local = np.einsum("kji,kj->ki", Rs, p - cs)         # R^T (p - c), each box's frame
-        q = np.abs(local) - hss
-        outside = np.linalg.norm(np.maximum(q, 0.0), axis=1)
-        inside = np.minimum(q.max(axis=1), 0.0)
-        return float(np.min(outside + inside))
+        return box_clearance(p, *self.obstacles[w][:3])
 
     # ------------------------------------------------------------------ perception (FinalRacer)
     def image(self, w, p, yaw, depth_all=None):
@@ -406,7 +530,8 @@ class RaceVecEnv:
         bonus = np.zeros(self.n)
         t0 = time.perf_counter()
         # level camera at each drone's position and yaw (see image())
-        depth = self.env.render_depth_all(positions=p, yaws=yaw) if self.splat is None else None
+        depth = (self.env.render_depth_all(positions=p, yaws=yaw)
+                 if self.images == "mjx" else None)
         self.render_s += time.perf_counter() - t0
         for w in np.flatnonzero(mask):
             r = self.racers[w]
@@ -422,12 +547,15 @@ class RaceVecEnv:
             if leg.kind not in ("racing", "unknown"):
                 self.seen[w] = False
                 continue
-            rgb, dep = self.image(w, p, yaw, depth)
-            if leg.kind == "racing":
-                det = r.detect_window(rgb, dep, state)
+            if self.noise is not None:
+                seen = self._noisy_estimate(w, r, p[w], yaw[w])
             else:
-                det = r.find_gap(rgb, dep, state)
-            seen = None if det is None else r.locate(det, dep, state)
+                rgb, dep = self.image(w, p, yaw, depth)
+                if leg.kind == "racing":
+                    det = r.detect_window(rgb, dep, state)
+                else:
+                    det = r.find_gap(rgb, dep, state)
+                seen = None if det is None else r.locate(det, dep, state)
             # -------------------------------------------------------------------
             self.seen[w] = seen is not None
             if pay and self.seen[w]:
@@ -437,10 +565,39 @@ class RaceVecEnv:
                     self.detects[w][r.leg] = paid + 1
         return bonus
 
+    def _noisy_estimate(self, w, r, p, yaw):
+        """images="noise": if the racer would look and the opening is in view, set its
+        estimate to the true opening plus this episode's board offset plus jitter and
+        count a hit. Returns the new centre, or None (not seen), as locate() does."""
+        e = r.estimate(r.leg)
+        if e.frozen or -e.along(p) <= racer_mod.NO_DETECT_RANGE:
+            return None                                     # _find_opening() would not look
+        tl = self.true_legs[w][r.leg]
+        n_t = np.array([tl.normal[0], tl.normal[1], 0.0])
+        n_t /= max(np.linalg.norm(n_t), 1e-9)
+        d = tl.centre - p
+        if float(-d @ n_t) >= 0.0:
+            return None                                     # past its true plane
+        c, s = math.cos(yaw), math.sin(yaw)
+        rng_ = c * d[0] + s * d[1]                          # depth along the optical axis
+        if rng_ <= 1e-6 or rng_ > NOISE_RANGE_M:
+            return None
+        if abs((-s * d[0] + c * d[1]) / rng_) > self.tan_x or abs(d[2] / rng_) > self.tan_y:
+            return None                                     # out of the field of view
+        nz = self.noise
+        dc, dyaw = self.board_off[w][tl.name.replace("_back", "")]
+        e.c = tl.centre + dc + self.noise_rng.normal(0.0, nz.jitter_m, 3)
+        e.n = _turn(n_t, dyaw + math.radians(self.noise_rng.normal(0.0, nz.jitter_yaw_deg)))
+        e.hits += 1
+        return e.c.copy()
+
     # ------------------------------------------------------------------ observation
     def _obs(self, p, v, yaw) -> np.ndarray:
-        """Every world's observation (race_obs.build_obs, the one RLRacer builds)."""
-        return np.stack([race_obs.build_obs(self.racers[w], p[w], v[w], yaw[w], self.seen[w])
+        """Every world's observation (race_obs.build_obs, the one RLRacer builds); also
+        updates the critic's privileged inputs (critic_obs()) to match it."""
+        self.cobs = self._critic_obs(p, yaw)
+        past = self.history.past
+        return np.stack([race_obs.build_obs(self.racers[w], p[w], v[w], yaw[w], self.seen[w], past[w])
                          for w in range(self.n)])
 
     # ------------------------------------------------------------------ the step
@@ -452,19 +609,22 @@ class RaceVecEnv:
         # 1. the command Wrapper.py would send for this action, from each drone's own pose
         cmds = [self.commanders[w].command(a[w], yaw0[w]) for w in range(self.n)]
         self.last_cmd = hover_array(cmds)
+        self.history.push(a)                            # in the next observation
         floor = self.env.floor_z
 
         # 2. physics: one frame of the firmware's hover loop on crazyflow's dynamics
         self.plant.fly(self.last_cmd, self.dt)
         self.env._mark_unsynced()
         self.t += self.dt
-        self.env._sync()
+        if self.noise is None:
+            self.env._sync()                            # MJX: contacts and the depth render
         p, _, yaw = self._states()
         self.vel = (p - p0) / self.dt                   # measured, as the runtime does
         v = self.vel.copy()
 
         # 3. crashes and scoring
-        touched = np.asarray(self.sim.contacts("drone:0")).any(axis=-1)
+        touched = (self._touching(p) if self.noise is not None
+                   else np.asarray(self.sim.contacts("drone:0")).any(axis=-1))
         outside = np.any(p < ce.BOX_MIN, axis=1) | np.any(p > ce.BOX_MAX, axis=1)
         low = p[:, 2] < floor + 0.10
         crashed = touched | outside | low
@@ -533,9 +693,12 @@ class RaceVecEnv:
         # are reset below); summed over REWARD_TERMS it is the episode's return
         info["reward_terms"] = self.ep_terms.copy()
         done = terminated | truncated
+        info["critic_obs"] = self.cobs.copy()
         if done.any():
             info["final_obs"] = obs.copy()
+            info["final_critic_obs"] = self.cobs.copy()
             obs = self.reset(done)                        # new layouts for the worlds that ended
+            info["critic_obs"] = self.cobs.copy()         # ... and the critic's inputs on them
         return obs, reward.astype(np.float32), terminated, truncated, info
 
     def close(self):
