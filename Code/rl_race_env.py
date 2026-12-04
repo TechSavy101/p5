@@ -123,8 +123,8 @@ KINDS = ("racing", "unknown", "finish")
 @dataclass
 class RewardConfig:
     score_weight: float = 1.0       # x Wrapper.score() points gained
-    gate_bonus: float = 5.0         # per window passed
-    progress_weight: float = 2.0    # per metre closer to the next true opening
+    gate_bonus: float = 20.0        # per window passed
+    progress_weight: float = 10.0    # per metre closer to the next true opening
     crash_penalty: float = -200.0   # board contact, geofence, floor: episode over
     miss_penalty: float = -10.0     # crossed a window's plane outside its opening
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing

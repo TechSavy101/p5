@@ -417,6 +417,13 @@ def main(argv=None):
                    help="perception sees MJX depth (the default; for --eval of a --splat run)")
     ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
+    ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
+    ap.add_argument("--gate_bonus", type=float, default=20.0, help = "Per Window Passed weight.")
+    ap.add_argument("--progress_weight", type=float, default=10.0, help = "Per metre closer to the next true opening.")
+    ap.add_argument("--crash_penalty", type=float, default=-200.0, help = "Board contact, geofence, floor: episode over.")
+    ap.add_argument("--miss_penalty", type=float, default=-10.0, help = "Crossed a window's plane outside its opening weight.")
+    ap.add_argument("--finish_bonus", type=float, default=100.0, help = "x (1 - t / max_time_s) on finishing.")
+    ap.add_argument("--step_penalty", type=float, default=-.02, help = "Penalty weight for each step.")
     a = ap.parse_args(argv)
     images = "splat" if a.splat else ("mjx" if a.mjx else None)
     if a.eval:
@@ -430,7 +437,8 @@ def main(argv=None):
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
-    train(cfg, perturb, RewardConfig(), run_dir, resume=a.resume)
+    train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
+                                     miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty), run_dir, resume=a.resume)
     return 0
 
 
