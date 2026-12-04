@@ -7,6 +7,7 @@
     python Code/train_racer.py --eval runs/racer/best.pkl       # 16 fresh layouts, deterministic
     python Code/train_racer.py --eval runs/racer/best.pkl --watch   # ... and draw world 0
     python Code/train_racer.py --splat                          # perception sees the splat (GPU)
+    python Code/train_racer.py --random_start                   # start partway along the course
 
 IMAGES: what FinalRacer's perception is handed (RaceVecEnv's `images`).
   default   depth from MJX ray casting against the MuJoCo boards, --depth-width
@@ -37,6 +38,9 @@ Logs: runs/<run>/progress.csv, one row per update:
   * completion and crash rates;
   * mean Wrapper.score() points;
   * the mean time of the completed runs.
+With --random_start, points and gates count only what each episode flew (the
+legs credited at its start are taken off); complete and finish time still
+include runs that began partway along.
 Checkpoints: latest.pkl every update, best.pkl at the highest smoothed
 (points, -time).
 """
@@ -91,6 +95,8 @@ class PPOConfig:
     images: str = "mjx"             # "mjx" or "splat": see IMAGES above
     splat_backend: str = "auto"
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
+    random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
+    random_start_prob: float = 0.8  # ... this often; the rest start at the layout's start
 
 
 class RunningMeanStd:
@@ -261,7 +267,8 @@ class PPO:
 def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=None):
     return RaceVecEnv(n_worlds=cfg.worlds, seed=cfg.seed if seed is None else seed, perturb=perturb,
                       reward=reward, max_time_s=cfg.max_time_s, depth_width=cfg.depth_width,
-                      images=cfg.images, splat_backend=cfg.splat_backend)
+                      images=cfg.images, splat_backend=cfg.splat_backend,
+                      random_start=cfg.random_start, random_start_prob=cfg.random_start_prob)
 
 
 def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir: str, resume=None):
@@ -308,8 +315,12 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                 buf["rew"][t] = r
                 buf["done"][t] = (term | trunc).astype(np.float32)
                 for w in np.flatnonzero(term | trunc):
-                    recent.append((ep_ret[w], info["points"][w], info["time_s"][w],
-                                   bool(info["complete"][w]), bool(info["crashed"][w]), int(info["gates"][w])))
+                    # points and legs FLOWN this episode: a random start's credited legs
+                    # (and their points) are taken off, so logs and best.pkl compare
+                    # like with like (no change without --random_start)
+                    recent.append((ep_ret[w], info["points"][w] - info["start_points"][w], info["time_s"][w],
+                                   bool(info["complete"][w]), bool(info["crashed"][w]),
+                                   int(info["gates"][w] - info["start_gate"][w])))
                     ep_ret[w] = 0.0
                     n_ep += 1
                 obs = obs2
@@ -413,7 +424,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     opening on it, and save the frames, a video and errors.csv there (perception_debug)."""
     with open(path, "rb") as fh:
         saved = pickle.load(fh)["cfg"]
-    cfg = PPOConfig(**{**saved, "worlds": worlds, "seed": seed})
+    # always from the layout's start, whatever the run trained with
+    cfg = PPOConfig(**{**saved, "worlds": worlds, "seed": seed, "random_start": False})
     agent = PPO(cfg)
     agent.load(path)
     if max_time_s:
@@ -500,6 +512,12 @@ def main(argv=None):
     ap.add_argument("--hole", choices=("measured", "random"), default=PerturbConfig.unknown_hole,
                     help="the unknown window in MuJoCo: the real panel (unknown_panel.json) or "
                          "random hole variants")
+    ap.add_argument("--random_start", action="store_true",
+                    help="start episodes at rest at a random point of the reference path, facing the "
+                         "next window, with the legs before it counted as passed (--eval never does)")
+    ap.add_argument("--random_start_prob", type=float, default=PPOConfig.random_start_prob,
+                    help="with --random_start: the fraction of episodes that start randomly; "
+                         "the rest start at the layout's start")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
@@ -546,11 +564,15 @@ def main(argv=None):
         return 0
     cfg = PPOConfig(worlds=a.worlds, total_steps=a.steps, rollout=a.rollout, lr=a.lr, seed=a.seed,
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
-                    splat_backend=a.splat_backend or "auto")
+                    splat_backend=a.splat_backend or "auto",
+                    random_start=a.random_start, random_start_prob=a.random_start_prob)
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
+    if cfg.random_start:
+        print("random starts: %.0f%% of episodes begin partway along the reference path"
+              % (100 * cfg.random_start_prob))
     train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
                                      miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty,
                                      close_call_penalty=a.close_call_penalty,

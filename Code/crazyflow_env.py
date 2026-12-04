@@ -670,6 +670,21 @@ class P5CourseEnv:
             pos=jnp.asarray(pos), quat=jnp.asarray(quat), vel=zeros, ang_vel=jnp.zeros_like(st.ang_vel)))
         self._mark_unsynced()
 
+    def place_drones(self, worlds, positions, yaws):
+        """Put world worlds[i]'s drone at positions[i], level at yaws[i], at rest
+        (e.g. a start partway along the course instead of the layout's start)."""
+        st = self.sim.data.states
+        pos, quat = np.array(st.pos), np.array(st.quat)
+        vel, ang = np.array(st.vel), np.array(st.ang_vel)
+        for w, p, y in zip(worlds, positions, yaws):
+            pos[w, 0] = np.asarray(p, float)
+            quat[w, 0] = Rotation.from_euler("z", float(y)).as_quat()
+            vel[w, 0] = 0.0
+            ang[w, 0] = 0.0
+        self.sim.data = self.sim.data.replace(states=st.replace(
+            pos=jnp.asarray(pos), quat=jnp.asarray(quat), vel=jnp.asarray(vel), ang_vel=jnp.asarray(ang)))
+        self._mark_unsynced()
+
     def _mark_unsynced(self):
         self.sim.data = self.sim.data.replace(core=self.sim.data.core.replace(mjx_synced=False))
 

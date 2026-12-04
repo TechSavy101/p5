@@ -35,7 +35,9 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
         seen = racer.locate(det, depth, state)
    They run on this world's camera image, by `images`:
      "mjx"    depth only, MJX rays against the MuJoCo boards
-              (crazyflow_env.render_depth_all, depth_width wide, default 96 x 64);
+              (crazyflow_env.render_depth_all, depth_width wide, default 96 x 64),
+              from a level camera at the drone's position and yaw (no roll or
+              pitch: what the policy assumes in flight);
      "splat"  RGB + depth from the Gaussian splat with this world's boards moved
               to its layout (splat_worlds.py), rendered as Wrapper.py renders,
               at the contract's size (p5_contract.json: 320 x 213).
@@ -132,6 +134,16 @@ from race_obs import ACT_DIM, KINDS, OBS_DIM                        # noqa: E402
 from Wrapper import score                                           # noqa: E402  the race's points
 
 CONTROL_HZ = 15
+# random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
+# at least this far before the next opening's plane, by its kind: room to see a window
+# on the way out; behind the unknown window (its run back) and before the finish the
+# reference path leaves only ~0.25-0.4 m and ~0.4-0.6 m, so less is asked there
+START_BEFORE_M = {"racing": 0.40, "unknown": 0.40, "unknown_back": 0.20, "finish": 0.25}
+START_AFTER_M = 0.15            # at least this far past the previous opening's plane
+START_CLEAR_M = 0.15            # drone centre at least this far from every board / stand
+START_YAW_JITTER_DEG = 10.0     # +- on the yaw that faces the next window
+START_TRIES = 50                # samples before falling back on the layout's start
+LOOK_BEYOND_M = 1.0             # face a point this far past the next window (flyby's rule)
 SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop ticks every 6
 
 
@@ -157,7 +169,8 @@ class RaceVecEnv:
     def __init__(self, n_worlds: int = 4, seed: int = 0, perturb: PerturbConfig = PerturbConfig(),
                  reward: RewardConfig = RewardConfig(), max_time_s: float = 20.0,
                  depth_width: int = 96, device: str = "cpu", images: str = "mjx",
-                 splat_backend: str = "auto", contract: Optional[str] = None):
+                 splat_backend: str = "auto", contract: Optional[str] = None,
+                 random_start: bool = False, random_start_prob: float = 1.0):
         """images: what perception is handed.
              "mjx"    depth from MJX ray casting against the MuJoCo boards, depth_width
                       wide; no RGB (crazyflow_env.render_depth_all).
@@ -165,6 +178,13 @@ class RaceVecEnv:
                       boards moved to its layout (splat_worlds.py), at the contract's
                       size, with Wrapper.py's renderer: splat_backend gpu (gsplat),
                       cpu (numpy, slow) or auto.
+        random_start: with probability random_start_prob, an episode starts at rest at
+            a random point of the world's reference path (P5CourseEnv.reference_paths,
+            the trajectory crazyflow_env draws), facing the next window, instead of at
+            the layout's start. The legs before that point count as passed: the course,
+            the racer and the points begin there (see _random_start), so no reward is
+            paid for them. info["start_gate"] / info["start_points"]: the legs and points
+            credited at each episode's start (0 from the layout's start).
         """
         if images not in ("mjx", "splat"):
             raise ValueError("images %r: mjx or splat" % images)
@@ -201,6 +221,11 @@ class RaceVecEnv:
         # the last frame, zero on a run's first frame (not crazyflow's true velocity)
         self.vel = np.zeros((self.n, 3))
         self._seed = seed
+        self.random_start = bool(random_start)
+        self.random_start_prob = float(random_start_prob)
+        self.start_rng = np.random.default_rng(seed + 7919)
+        self.start_gate = np.zeros(self.n, int)     # legs credited at the episode's start
+        self.start_pts = np.zeros(self.n)           # ... and their points (beyond take-off's)
         self.splat = None
         if images == "splat":
             from splat_worlds import SplatWorlds
@@ -230,15 +255,34 @@ class RaceVecEnv:
         if self.splat is not None:                       # the splat follows the new layouts
             for w in np.flatnonzero(mask):
                 self.splat.set_layout(w, self.env.layouts[w])
+        self.start_gate[mask] = 0
+        starts = {}
+        if self.random_start:
+            for w in np.flatnonzero(mask):
+                self.obstacles[w] = self._world_boxes(w)     # the clearance test needs them
+                if self.start_rng.random() < self.random_start_prob:
+                    st = self._random_start(w)
+                    if st is not None:
+                        starts[w] = st
+            if starts:
+                ws = list(starts)
+                self.env.place_drones(ws, [starts[w][0] for w in ws], [starts[w][1] for w in ws])
         p, v, yaw = self._states()
         for w in np.flatnonzero(mask):
             spec = self.env.course_spec(w)
             self.specs[w] = spec
             self.courses[w] = GateCourse([Gate.from_dict(g) for g in spec["gates"]])
             self.racers[w].reset()
+            k = starts[w][2] if w in starts else 0
+            # a random start: the legs before it count as flown, for the course
+            # (only its next gate is armed), the racer (the leg it looks for) and the points
+            self.courses[w].next_index = k
+            self.racers[w].leg = k
+            self.start_gate[w] = k
             self.detects[w] = {}
             self.t[w] = 0.0
-            self.pts[w] = score(spec, 0)[0]
+            self.pts[w] = score(spec, k)[0]
+            self.start_pts[w] = self.pts[w] - score(spec, 0)[0]
             self.dist[w] = self.courses[w].distance_to_next(p[w])
             self.obstacles[w] = self._world_boxes(w)
             self.clearance[w] = self._clearance(w, p[w])
@@ -247,6 +291,52 @@ class RaceVecEnv:
         self.plant.reset(mask)
         self._perceive(mask, p, v, yaw, pay=False)
         return self._obs(p, v, yaw)
+
+    # ------------------------------------------------------------------ random starts
+    def _random_start(self, w):
+        """A start partway along world w's reference path: (position, yaw, next leg), or
+        None if no sample passes the checks (the layout's start is used then).
+
+        A point is drawn uniformly by arc length over the outbound and return paths.
+        The next leg is the first whose opening the path reaches after that point
+        (outbound legs on the outbound path, the run back and the finish on the
+        return). The point must be START_BEFORE_M[kind] before that opening's plane,
+        START_AFTER_M past the previous one, and START_CLEAR_M from every board and
+        stand. The yaw faces LOOK_BEYOND_M past the next window, as flyby() looks,
+        +- START_YAW_JITTER_DEG. Ground truth (the true layout) is used only to
+        place the drone, never as a policy input."""
+        out, ret = self.env.reference_paths(w)
+        legs = self.env.layouts[w].race.legs
+        n_out = sum(1 for l in legs if not l.back and l.kind != "finish")
+        # arc length (outbound, then return + out.length) where the path meets each opening
+        s_leg = []
+        for i, leg in enumerate(legs):
+            path, s0 = (out, 0.0) if i < n_out else (ret, out.length)
+            j = int(np.argmin(np.linalg.norm(path.pts - leg.centre, axis=1)))
+            s_leg.append(s0 + float(path.cum[j]))
+        total = out.length + ret.length
+        for _ in range(START_TRIES):
+            s = float(self.start_rng.uniform(0.0, total))
+            p = out.at(s) if s < out.length else ret.at(s - out.length)
+            k = next((i for i, sl in enumerate(s_leg) if sl > s), None)
+            if k is None:
+                continue                                    # past the finish
+            kind = "unknown_back" if (legs[k].kind == "unknown" and legs[k].back) else legs[k].kind
+            if legs[k].along(p) > -START_BEFORE_M.get(kind, 0.40):
+                continue
+            if k > 0 and legs[k - 1].along(p) < START_AFTER_M:
+                continue
+            if not np.all((p > ce.BOX_MIN + 0.05) & (p < ce.BOX_MAX - 0.05)):
+                continue
+            if self._clearance(w, p) < START_CLEAR_M:
+                continue
+            look = legs[k].centre + LOOK_BEYOND_M * legs[k].normal - p
+            if np.linalg.norm(look[:2]) < 0.2:
+                look = legs[k].normal
+            yaw = math.atan2(look[1], look[0]) + math.radians(
+                self.start_rng.uniform(-START_YAW_JITTER_DEG, START_YAW_JITTER_DEG))
+            return p.copy(), yaw, k
+        return None
 
     # ------------------------------------------------------------------ obstacles (reward only)
     def _world_boxes(self, w):
@@ -274,16 +364,15 @@ class RaceVecEnv:
     def image(self, w, p, yaw, depth_all=None):
         """World w's camera image now: (rgb or None, depth (H, W) metres).
 
-        MJX: from the drone's onboard camera (roll, pitch and yaw), only the boxes'
-        depth, no RGB. depth_all is render_depth_all(return_pose=True)'s tuple; the
-        camera pose goes to world w's finder for its next find(). The splat is a
-        level camera at (p, yaw), the finder's default."""
+        Both sources are a LEVEL camera at the drone's position and yaw, the pose
+        the finder assumes by default and the one FinalRacer / RLRacer assume in
+        flight: the drone's roll and pitch are not modelled.
+        MJX: only the boxes' depth, no RGB; depth_all is the (n_worlds, H, W) stack
+        render_depth_all(p, yaw) made for this frame. Splat: rendered at (p, yaw)."""
         if self.splat is None:
             if depth_all is None:
-                depth_all = self.env.render_depth_all(return_pose=True)
-            depth, cam_p, cam_R = depth_all
-            self.racers[w].finder.camera_pose = (cam_p[w], cam_R[w])
-            return None, depth[w]
+                depth_all = self.env.render_depth_all(positions=p, yaws=yaw)
+            return None, depth_all[w]
         t0 = time.perf_counter()
         rgb, dep = self.splat.render(w, p[w], yaw[w])
         self.render_s += time.perf_counter() - t0
@@ -295,7 +384,8 @@ class RaceVecEnv:
         paid or counted (the reset frame, before the policy has acted)."""
         bonus = np.zeros(self.n)
         t0 = time.perf_counter()
-        depth = self.env.render_depth_all(return_pose=True) if self.splat is None else None
+        # level camera at each drone's position and yaw (see image())
+        depth = self.env.render_depth_all(positions=p, yaws=yaw) if self.splat is None else None
         self.render_s += time.perf_counter() - t0
         for w in np.flatnonzero(mask):
             r = self.racers[w]
@@ -317,7 +407,6 @@ class RaceVecEnv:
             else:
                 det = r.find_gap(rgb, dep, state)
             seen = None if det is None else r.locate(det, dep, state)
-            r.finder.camera_pose = None         # unused this frame (no find() ran): drop it
             # -------------------------------------------------------------------
             self.seen[w] = seen is not None
             if pay and self.seen[w]:
@@ -360,7 +449,9 @@ class RaceVecEnv:
         crashed = touched | outside | low
         reward = np.full(self.n, rc.step_penalty, dtype=float)
         complete = np.zeros(self.n, bool)
-        info: Dict[str, np.ndarray] = {"gates": np.zeros(self.n, int)}
+        info: Dict[str, np.ndarray] = {"gates": np.zeros(self.n, int),
+                                       "start_gate": self.start_gate.copy(),
+                                       "start_points": self.start_pts.copy()}
         for w in range(self.n):
             course = self.courses[w]
             target = course.next_gate                   # the opening self.dist measures to
