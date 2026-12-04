@@ -1,6 +1,3 @@
-#!/bin/bash
-# PPO training of the P5 racer (Code/train_racer.py) on a Turing GPU node.
-#   cd ~/scratch/rbe595/p5 && sbatch Code/sim_run.sbatch                                   # train, defaults
 #   sbatch Code/sim_run.sbatch --worlds 32 --steps 2000000                                 # extra args go to train_racer.py
 #   sbatch Code/sim_run.sbatch --splat                                                     # perception sees the splat (gsplat on this GPU)
 #   python Code/train_racer.py --splat --splat-backend gpu --worlds 2 --steps 64 --rollout 16   # quick GPU check first, on an interactive node
@@ -30,11 +27,11 @@ cd "${SLURM_SUBMIT_DIR:-$PWD}"
 echo "node: $(hostname)   job: ${SLURM_JOB_ID:-local}   run: runs/$RUN   args: $*"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 "$PY" -c "import jax; print('jax', jax.__version__, jax.devices())" || true
-
+echo "sw - 1, gb - 100, pw - 50, crash_p - -300, --miss_p - -10 --finish_bonus = 1000, step_p - .05, --close_call_penalty = 0.0"
 OUT="runs/$RUN"
 mkdir -p "$OUT"
 set +e
-"$PY" Code/train_racer.py --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
+"$PY" Code/train_racer.py --score_weight 1 --gate_bonus 100 --progress_weight 50 --crash_penalty -300 --miss_penalty -10 --finish_bonus 1000 --step_penalty -.05 --close_call_penalty 0.0 --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
 STATUS=${PIPESTATUS[0]}
 set -e
 
