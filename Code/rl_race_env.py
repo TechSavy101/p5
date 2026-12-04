@@ -93,6 +93,10 @@ THE REWARD (RewardConfig; change it in one place and say so)
     slow        every frame the MEASURED speed |v| is under slow_speed_ms:
                 slow_penalty x (1 - |v| / slow_speed_ms), the full penalty
                 when stopped, 0 at the threshold, so hovering costs.
+    detect      detect_bonus for every detection of the window being flown to
+                that perception accepts (FinalRacer.locate()), at most
+                detect_cap per leg: it pays for pointing the camera at the
+                next window, not for hovering in front of one.
     time        finishing pays finish_bonus x (1 - t / max_time_s), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
@@ -144,6 +148,8 @@ class RewardConfig:
     close_call_padding_m: float = 0.15  # drone centre -> nearest board/stand surface
     slow_penalty: float = -0.5      # per frame when stopped; 0 at slow_speed_ms
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
+    detect_bonus: float = 2.0       # per accepted detection of the next window
+    detect_cap: int = 5             # detections paid per leg
 
 class RaceVecEnv:
     """n_worlds P5 races in one crazyflow Sim, each on its own random layout."""
@@ -186,6 +192,7 @@ class RaceVecEnv:
         self.pts = np.zeros(self.n)                 # Wrapper.score() points so far
         self.dist = np.zeros(self.n)                # to the next true opening
         self.seen = np.zeros(self.n, bool)
+        self.detects: List[Dict[int, int]] = [{} for _ in range(self.n)]   # leg -> detections paid
         # every world's solid boxes (plates + stands) in world coordinates, for the
         # close-call penalty: centres (K, 3), rotations (K, 3, 3), half sizes (K, 3)
         self.obstacles: List[Optional[tuple]] = [None] * self.n
@@ -229,6 +236,7 @@ class RaceVecEnv:
             self.specs[w] = spec
             self.courses[w] = GateCourse([Gate.from_dict(g) for g in spec["gates"]])
             self.racers[w].reset()
+            self.detects[w] = {}
             self.t[w] = 0.0
             self.pts[w] = score(spec, 0)[0]
             self.dist[w] = self.courses[w].distance_to_next(p[w])
@@ -237,7 +245,7 @@ class RaceVecEnv:
             self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
             self.last_cmd[w] = (0.0, 0.0, 0.0, p[w, 2])
         self.plant.reset(mask)
-        self._perceive(mask, p, v, yaw)
+        self._perceive(mask, p, v, yaw, pay=False)
         return self._obs(p, v, yaw)
 
     # ------------------------------------------------------------------ obstacles (reward only)
@@ -281,8 +289,11 @@ class RaceVecEnv:
         self.render_s += time.perf_counter() - t0
         return rgb, dep
 
-    def _perceive(self, mask, p, v, yaw):
-        """FinalRacer.act()'s perception for the worlds in mask, then its leg bookkeeping."""
+    def _perceive(self, mask, p, v, yaw, pay=True):
+        """FinalRacer.act()'s perception for the worlds in mask, then its leg bookkeeping.
+        Returns each world's detection bonus (RewardConfig.detect_*); pay=False: none
+        paid or counted (the reset frame, before the policy has acted)."""
+        bonus = np.zeros(self.n)
         t0 = time.perf_counter()
         depth = self.env.render_depth_all(return_pose=True) if self.splat is None else None
         self.render_s += time.perf_counter() - t0
@@ -309,6 +320,12 @@ class RaceVecEnv:
             r.finder.camera_pose = None         # unused this frame (no find() ran): drop it
             # -------------------------------------------------------------------
             self.seen[w] = seen is not None
+            if pay and self.seen[w]:
+                paid = self.detects[w].get(r.leg, 0)
+                if paid < self.rcfg.detect_cap:
+                    bonus[w] = self.rcfg.detect_bonus
+                    self.detects[w][r.leg] = paid + 1
+        return bonus
 
     # ------------------------------------------------------------------ observation
     def _obs(self, p, v, yaw) -> np.ndarray:
@@ -341,7 +358,7 @@ class RaceVecEnv:
         outside = np.any(p < ce.BOX_MIN, axis=1) | np.any(p > ce.BOX_MAX, axis=1)
         low = p[:, 2] < floor + 0.10
         crashed = touched | outside | low
-        reward = np.full(self.n, rc.step_penalty)
+        reward = np.full(self.n, rc.step_penalty, dtype=float)
         complete = np.zeros(self.n, bool)
         info: Dict[str, np.ndarray] = {"gates": np.zeros(self.n, int)}
         for w in range(self.n):
@@ -382,11 +399,12 @@ class RaceVecEnv:
         truncated = ~terminated & (self.t >= self.max_time_s)
 
         # 4. perception and the next observation
-        self._perceive(~terminated, p, v, yaw)
+        reward += self._perceive(~terminated, p, v, yaw)        # pays for detections
         obs = self._obs(p, v, yaw)
 
         info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
-                    touched=touched, outside=outside, low=low, clearance=self.clearance.copy())
+                    touched=touched, outside=outside, low=low, clearance=self.clearance.copy(),
+                    detected=self.seen.copy())
         done = terminated | truncated
         if done.any():
             info["final_obs"] = obs.copy()

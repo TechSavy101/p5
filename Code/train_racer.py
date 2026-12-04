@@ -349,10 +349,57 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
         env.close()
 
 
+def _frame_z(z):
+    """A rotation (flattened, row-major) whose third column is the unit vector z: MuJoCo
+    draws an arrow marker along its local z."""
+    z = np.asarray(z, float) / (np.linalg.norm(z) + 1e-12)
+    x = np.cross([0.0, 0.0, 1.0], z) if abs(z[2]) < 0.9 else np.cross([1.0, 0.0, 0.0], z)
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(z, x), z]).reshape(-1)
+
+
+def perception_markers(env: RaceVecEnv, w: int) -> list:
+    """World w's perception state as viewer overlays (crazyflow_env.draw(markers=...)).
+
+    Every leg FinalRacer has an estimate for: a sphere at the estimated opening centre
+    and an arrow along the estimated normal (the way to fly through).
+        yellow    the leg the racer is on now (the policy's "next leg"); larger on a
+                  frame with an accepted detection
+        magenta   locked (>= HITS_LOCK detections)
+        grey      still the prior (the training map, or the outbound leg flipped)
+    A white sphere marks the drone, and a yellow dotted line runs from it to the
+    estimate it is flying at. The true openings stay green (crazyflow_env)."""
+    import mujoco
+    from policy import HITS_LOCK
+    racer = env.racers[w]
+    p = np.asarray(env.sim.data.states.pos[w, 0], float)
+    S, A = mujoco.mjtGeom.mjGEOM_SPHERE, mujoco.mjtGeom.mjGEOM_ARROW
+    out = [dict(type=S, pos=p, size=np.full(3, 0.035), rgba=np.array([1.0, 1.0, 1.0, 1.0]))]
+    for i, e in sorted(racer.est.items()):
+        current = i == racer.leg
+        if current:
+            rgba = np.array([1.0, 0.9, 0.0, 1.0])
+        elif e.hits >= HITS_LOCK:
+            rgba = np.array([1.0, 0.1, 0.9, 0.9])
+        else:
+            rgba = np.array([0.6, 0.6, 0.6, 0.6])
+        r = 0.045 if current and env.seen[w] else 0.03
+        out.append(dict(type=S, pos=e.c, size=np.full(3, r), rgba=rgba))
+        out.append(dict(type=A, pos=e.c, mat=_frame_z(e.n), size=np.array([0.012, 0.012, 0.3]),
+                        rgba=rgba))
+        if current:
+            for s in np.linspace(0.0, 1.0, 12)[1:-1]:
+                out.append(dict(type=S, pos=p + s * (e.c - p), size=np.full(3, 0.008), rgba=rgba))
+    return out
+
+
 def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=None,
-             images=None, splat_backend=None):
+             images=None, splat_backend=None, video=None, video_wh=(960, 540), follow=True):
     """Fly one episode on each of `worlds` fresh layouts with the mean action; print the
-    race result per world as Wrapper.py would."""
+    race result per world as Wrapper.py would. video: save world view_world's flight
+    (offscreen, 15 fps) to this path, .gif, or .mp4 if imageio-ffmpeg is installed.
+    watch / video draw perception's estimates (perception_markers); follow: a chase
+    camera on the drone instead of the whole course."""
     with open(path, "rb") as fh:
         saved = pickle.load(fh)["cfg"]
     cfg = PPOConfig(**{**saved, "worlds": worlds, "seed": seed})
@@ -369,7 +416,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     obs = env.reset()
     over = np.zeros(worlds, bool)
     result = [None] * worlds
-    if watch:
+    frames = []
+    if watch or video:
         import crazyflow_env as ce
     while not over.all():
         a, _, _ = agent.act(obs, deterministic=True)
@@ -378,8 +426,26 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
             over[w] = True
             result[w] = (info["points"][w], info["time_s"][w], bool(info["complete"][w]),
                          bool(info["crashed"][w]), int(info["gates"][w]))
-        if watch and not over[view_world]:
-            ce.draw(env.env, view_world)
+        # a world that ends is reset onto a new layout in the same step: stop drawing it
+        if (watch or video) and not over[view_world]:
+            marks = perception_markers(env, view_world)
+            cam = {"paths": False}                      # no reference path: the policy has none
+            if follow:                                 # chase camera: CAM's angles, closer in
+                cam.update(lookat=np.asarray(env.sim.data.states.pos[view_world, 0], float),
+                           distance=2.0)
+            if watch:
+                ce.draw(env.env, view_world, markers=marks, **cam)
+            if video:
+                frames.append(np.asarray(ce.draw(env.env, view_world, mode="rgb_array",
+                                                 width=video_wh[0], height=video_wh[1],
+                                                 markers=marks, **cam)))
+    if video and frames:
+        import imageio.v2 as imageio
+        if video.lower().endswith(".gif"):
+            imageio.mimsave(video, frames, duration=1000.0 / 15, loop=0)
+        else:
+            imageio.mimsave(video, frames, fps=15, macro_block_size=1)   # needs imageio-ffmpeg
+        print("saved world %d's flight (%d frames) to %s" % (view_world, len(frames), video))
     print("\n%s on %d fresh layouts:" % (path, worlds))
     for w, (pts, t, comp, crash, g) in enumerate(result):
         print("  world %2d: %3d / 100 points, %2d / 9 legs, %5.1f s  %s"
@@ -411,6 +477,11 @@ def main(argv=None):
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
     ap.add_argument("--watch", action="store_true", help="with --eval: draw world 0")
+    ap.add_argument("--video", default=None, metavar="PATH",
+                    help="with --eval: save the viewed world's flight, .gif (or .mp4 with imageio-ffmpeg)")
+    ap.add_argument("--view", type=int, default=0, help="with --eval: the world --watch / --video show")
+    ap.add_argument("--wide", action="store_true",
+                    help="with --watch / --video: the fixed whole-course camera, not the chase camera")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--splat", action="store_true",
                    help="perception sees the splat, boards moved per world (see IMAGES)")
@@ -431,13 +502,17 @@ def main(argv=None):
                     help="Metres from a board/stand surface where the close-call penalty starts (0: off).")
     ap.add_argument("--slow_penalty", type=float, default=-0.5,
                     help="Per-step penalty when stopped, ramping linearly to 0 at --slow_speed.")
+    ap.add_argument("--detect_bonus", type=float, default=2.0,
+                    help="Per accepted perception detection of the next window (0: off).")
+    ap.add_argument("--detect_cap", type=int, default=5, help="Detections paid per leg.")
     ap.add_argument("--slow_speed", type=float, default=0.3,
                     help="Measured speed (m/s) under which the slow penalty applies (0: off).")
     a = ap.parse_args(argv)
     images = "splat" if a.splat else ("mjx" if a.mjx else None)
     if a.eval:
         evaluate(a.eval, worlds=a.worlds, watch=a.watch, images=images,
-                 splat_backend=a.splat_backend)
+                 splat_backend=a.splat_backend, video=a.video, view_world=a.view,
+                 follow=not a.wide)
         return 0
     cfg = PPOConfig(worlds=a.worlds, total_steps=a.steps, rollout=a.rollout, lr=a.lr, seed=a.seed,
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
@@ -450,7 +525,8 @@ def main(argv=None):
                                      miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty,
                                      close_call_penalty=a.close_call_penalty,
                                      close_call_padding_m=a.close_call_padding,
-                                     slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed), run_dir, resume=a.resume)
+                                     slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
+                                     detect_bonus=a.detect_bonus, detect_cap=a.detect_cap), run_dir, resume=a.resume)
     return 0
 
 

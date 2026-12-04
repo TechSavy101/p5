@@ -1019,11 +1019,12 @@ def flyby(env: P5CourseEnv, view_world: int = 0, speed: float = 0.8, render: boo
     return {w: {"touched": flights[w].contacts, "perception": errors[w]} for w in range(n)}
 
 
-def _add_markers(viewer, env: P5CourseEnv, w: int, flight: Optional[_Flight]):
+def _add_markers(viewer, env: P5CourseEnv, w: int, flight: Optional[_Flight], paths: bool = True):
     """Overlays (drawn only, never seen by the depth camera): the reference path,
-    outbound blue and return orange, and the openings perception found, magenta."""
-    out, ret = env.reference_paths(w) if flight is None else flight.paths
-    for path, rgba in ((out, (0.2, 0.5, 1.0, 0.9)), (ret, (1.0, 0.55, 0.1, 0.9))):
+    outbound blue and return orange (unless paths is False), and the openings
+    perception found, magenta."""
+    out, ret = (env.reference_paths(w) if flight is None else flight.paths) if paths else (None, None)
+    for path, rgba in ((out, (0.2, 0.5, 1.0, 0.9)), (ret, (1.0, 0.55, 0.1, 0.9))) if paths else ():
         for s in np.arange(0.0, path.length, 0.07):
             viewer.add_marker(type=mujoco.mjtGeom.mjGEOM_SPHERE, pos=path.at(s),
                               size=np.full(3, 0.008), rgba=np.array(rgba))
@@ -1041,12 +1042,23 @@ CAM = {"lookat": np.array([2.3, 0.0, 0.7]), "distance": 5.5, "azimuth": -30.0, "
 
 
 def draw(env: P5CourseEnv, w: int, flight: Optional[_Flight] = None, mode: str = "human",
-         width: int = 1280, height: int = 720):
-    """Render world w (the viewer is created on the first call; overlays from the second)."""
+         width: int = 1280, height: int = 720, markers: Optional[list] = None,
+         lookat=None, distance: Optional[float] = None, paths: bool = True):
+    """Render world w (the viewer is created on the first call; overlays from the second).
+    markers: extra overlays, each a dict of add_marker() arguments (type, pos, size, mat, rgba).
+    lookat, distance: move the camera (e.g. to follow the drone); CAM's angles are kept.
+    paths: draw the reference path."""
     sim = env.sim
     env._sync()
     if sim.viewer is not None:
-        _add_markers(sim.viewer._get_viewer(mode), env, w, flight)
+        viewer = sim.viewer._get_viewer(mode)
+        if lookat is not None:
+            viewer.cam.lookat[:] = lookat
+        if distance is not None:
+            viewer.cam.distance = distance
+        _add_markers(viewer, env, w, flight, paths)
+        for m in markers or ():
+            viewer.add_marker(**m)
     return sim.render(mode=mode, world=w, cam_config=CAM, width=width, height=height)
 
 

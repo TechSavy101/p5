@@ -52,6 +52,14 @@ RANSAC_ITERS = 120                      # random planes tried
 MAX_POINTS = 2500                       # RANSAC works on at most this many points
 DARK_V = 0.13                           # max(R, G, B) below this counts as dark (see step 6)
 MIN_RADIUS_M = 0.10                     # the drone, props included, needs this inscribed radius
+CLIP_MAX = 0.03                         # a hole edge cut by the image frame over more than this
+                                        # fraction: the hole's extent along that axis is unknown
+RECT_FILL = 0.88                        # a cut hole filling at least this much of its bounding box
+                                        # is a rectangle (racing opening: >= 0.92 cut, in the sim; the
+                                        # unknown window's hole: <= 0.84): only then is the uncut axis kept
+CROP_FRAC = 0.15                        # clip test: crop this much more of the hole on the cut side
+CROP_TOL_M = 0.02                       # ... and an axis whose centroid then moves more than this
+                                        # (at the board) is not trusted either
 
 
 # --------------------------------------------------------------------------- #
@@ -304,6 +312,8 @@ class ApertureFinder:
         bw, bh = float(xs.max() - xs.min() + 1), float(ys.max() - ys.min() + 1)
         clip = (mask[0].sum() / bw, mask[-1].sum() / bw,        # top, bottom
                 mask[:, 0].sum() / bh, mask[:, -1].sum() / bh)  # left, right
+        trust, axes = self._clip_trust(mask, clip, ys, xs, cy, cx, float(t_plane[vy, ux]) / f_sub,
+                                       p0, R, K, s, pn, pd, centroid_w)
 
         # full-resolution mask for the FPV video, and the circle as points
         mask_full = np.repeat(np.repeat(mask, s, 0), s, 1)[:H, :W]
@@ -317,5 +327,69 @@ class ApertureFinder:
         self.last = {"cand": cand, "board": board, "hull": hull, "holes": holes,
                      "dist": dt, "chosen": mask, "step": s, "circle": (ux, vy, r_px)}
         return {"centre": centre_w, "centroid": centroid_w, "normal": pn, "radius_m": r_m, "range_m": float(t),
-                "touches_edge": touches, "clip": clip, "n_holes": int(nh), "inliers": int(best_cnt),
+                "touches_edge": touches, "clip": clip, "trust": trust, "axes": axes,
+                "n_holes": int(nh), "inliers": int(best_cnt),
                 "mask": mask_full, "corners": pts_draw}
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _clip_trust(mask, clip, ys, xs, cy, cx, m_per_px, p0, R, K, s, pn, pd, centroid_w):
+        """Which image axes of the hole's position the frame leaves trustworthy.
+
+        Returns trust (u_ok, v_ok): u is the image's horizontal axis, v its vertical;
+        and axes (au, av): the world directions on the board plane that +u and +v
+        move along at the centroid (unit), so the policy can keep only the trusted
+        components whatever the camera's roll or the viewing angle.
+
+        An axis the frame cuts (on either side, by more than CLIP_MAX) is not
+        trusted: the hole's extent along it is unknown, even when cut on both sides.
+        Cutting one axis biases the OTHER axis too when the hole is irregular
+        (the unknown window: cutting its top moves its centroid sideways), and
+        the hidden part's shape is unknown. So the uncut axis is kept only when
+          * the visible hole is a rectangle (fills >= RECT_FILL of its bounding
+            box), whose centroid the cut does not move sideways, and
+          * cutting CROP_FRAC more of it on the cut side(s) moves its centroid by
+            at most CROP_TOL_M along that axis (a check on the rectangle test).
+        """
+        top, bottom, left, right = (c > CLIP_MAX for c in clip)
+        cut_v, cut_u = top or bottom, left or right
+        u_ok, v_ok = not cut_u, not cut_v
+        if cut_u or cut_v:
+            fill = len(ys) / float((ys.max() - ys.min() + 1) * (xs.max() - xs.min() + 1))
+            if fill < RECT_FILL:
+                u_ok = v_ok = False
+
+        def recrop(keep):
+            if keep.sum() < 6:
+                return None
+            return ys[keep].mean(), xs[keep].mean()
+
+        if cut_v and u_ok:
+            m = max(1, int(round(CROP_FRAC * (ys.max() - ys.min() + 1))))
+            keep = np.ones(len(ys), bool)
+            if top:
+                keep &= ys >= ys.min() + m
+            if bottom:
+                keep &= ys <= ys.max() - m
+            c2 = recrop(keep)
+            u_ok = c2 is not None and abs(c2[1] - cx) * m_per_px <= CROP_TOL_M
+        if cut_u and v_ok:
+            m = max(1, int(round(CROP_FRAC * (xs.max() - xs.min() + 1))))
+            keep = np.ones(len(xs), bool)
+            if left:
+                keep &= xs >= xs.min() + m
+            if right:
+                keep &= xs <= xs.max() - m
+            c2 = recrop(keep)
+            v_ok = c2 is not None and abs(c2[0] - cy) * m_per_px <= CROP_TOL_M
+
+        # the board-plane directions of +u and +v at the centroid: back-project the
+        # pixels one step right and one step down and difference them on the plane
+        def on_plane(uu, vv):
+            rw = R @ np.array([(uu * s + 0.5 * s - K[0, 2]) / K[0, 0],
+                               (vv * s + 0.5 * s - K[1, 2]) / K[1, 1], 1.0])
+            return p0 + (-(p0 @ pn + pd) / (rw @ pn)) * rw
+        au, av = on_plane(cx + 1.0, cy) - centroid_w, on_plane(cx, cy + 1.0) - centroid_w
+        au /= max(np.linalg.norm(au), 1e-12)
+        av /= max(np.linalg.norm(av), 1e-12)
+        return (bool(u_ok), bool(v_ok)), (au, av)

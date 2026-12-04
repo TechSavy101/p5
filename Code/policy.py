@@ -135,8 +135,6 @@ NO_DETECT_RANGE = 0.45                  # closer than this the hole is clipped: 
 JUMP_UNLOCKED = 0.55                    # max jump from the map prior to a first detection, m
 JUMP_LOCKED = 0.25                      # max jump once locked, m
 BACK_SHIFT_MAX = 0.12                   # run back: max move of the outbound measurement, m
-CLIP_MAX = 0.03                         # a hole side cut by the image frame over more than this
-                                        # fraction makes that axis untrustworthy
 SCAN_S = 6.0                            # seconds of yaw sweep before flying on the prior alone
 
 
@@ -442,21 +440,25 @@ class FinalRacer(Policy):
         e = self.estimate(self.leg)
         if e.frozen:
             return None
-        # A hole cut off by the image frame on ONE side has its centre pulled
-        # towards the visible part along that axis: keep only the other axis.
-        # Cut on both opposite sides (top and bottom) is symmetric: kept.
-        top, bottom, left, right = det.get("clip", (0.0, 0.0, 0.0, 0.0))
-        vert_bad = (top > CLIP_MAX) != (bottom > CLIP_MAX)
-        side_bad = (left > CLIP_MAX) != (right > CLIP_MAX)
-        accepted = not (vert_bad and side_bad)
+        # A hole cut off by the image frame has an unknown extent along the cut
+        # axis, and an irregular hole's centre moves along the other axis too.
+        # The finder says which image axes it still trusts (perception._clip_trust)
+        # and which world directions on the board they are: the detection is used
+        # along those only, our estimate along the rest. Nothing trusted: rejected.
+        u_ok, v_ok = det.get("trust", (True, True))
+        accepted = u_ok or v_ok
         if accepted:
-            # the hole's centroid is unbiased along an axis the frame does not cut
-            cd = np.asarray(det["centre" if not (vert_bad or side_bad) else "centroid"], float).copy()
-            if vert_bad:
-                cd[2] = e.c[2]                                  # keep our height
-            if side_bad:
-                sv = np.array([-e.n[1], e.n[0], 0.0])
-                cd += sv * float((e.c - cd) @ sv)               # keep our sideways position
+            if u_ok and v_ok:
+                cd = np.asarray(det["centre"], float).copy()
+            else:
+                # write centroid - estimate in the basis (au, av, plane normal), then
+                # keep the normal part (the plane is seen whatever the clip) and the
+                # trusted in-plane parts; the rest stays where we had it
+                au, av = det["axes"]
+                pn = np.asarray(det["normal"], float)
+                B = np.column_stack([au, av, pn])
+                x = np.linalg.solve(B, np.asarray(det["centroid"], float) - e.c)
+                cd = e.c + x[2] * pn + (x[0] * au if u_ok else 0.0) + (x[1] * av if v_ok else 0.0)
             nd = horiz_unit(det["normal"])
             # gates: the board must face roughly the way we expect, and the centre
             # must not jump (a big jump means another board or a bad plane)
