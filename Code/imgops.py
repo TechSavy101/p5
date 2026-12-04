@@ -159,10 +159,11 @@ def hull_fill(mask):
         img = np.zeros((h, w), np.uint8)
         cv2.fillConvexPoly(img, hull, 1)
         return img > 0
-    # only the boundary pixels of each row matter for the hull
-    rows = np.unique(ys)
-    first = np.array([xs[ys == r].min() for r in rows])
-    last = np.array([xs[ys == r].max() for r in rows])
+    # only the boundary pixels of each row matter for the hull: each row's first
+    # and last True pixel
+    rows = np.flatnonzero(m.any(axis=1))
+    first = m[rows].argmax(axis=1)
+    last = w - 1 - m[rows, ::-1].argmax(axis=1)
     pts = np.concatenate([np.stack([first, rows], 1), np.stack([last, rows], 1)])
     H = _hull_points(pts)
     if len(H) < 3:

@@ -171,22 +171,36 @@ class ApertureFinder:
         pts = P[cand]
         if len(pts) > MAX_POINTS:
             pts = pts[self.rng.choice(len(pts), MAX_POINTS, replace=False)]
-        best_n, best_d, best_cnt = None, None, 0
-        for _ in range(RANSAC_ITERS):
-            i = self.rng.choice(len(pts), 3, replace=False)     # three points -> one plane
-            q = pts[i]
-            nn = np.cross(q[1] - q[0], q[2] - q[0])
-            ln = np.linalg.norm(nn)
-            if ln < 1e-9:
-                continue                                        # the three were in a line
-            nn /= ln
-            if abs(nn[2]) > MAX_TILT:
-                continue                                        # floor-like: not a board
-            dd = -nn @ q[0]                                     # plane: nn . x + dd = 0
-            cnt = int((np.abs(pts @ nn + dd) < PLANE_TOL_M).sum())
-            if cnt > best_cnt:
-                best_n, best_d, best_cnt = nn, dd, cnt
-        if best_n is None or best_cnt < 40:
+        # All RANSAC_ITERS planes at once: three distinct points per plane, drawn
+        # uniformly (i1 skips i0; i2 skips both), then every plane's inliers counted
+        # in one (points x planes) product instead of one small numpy call per plane.
+        npts = len(pts)
+        i0 = self.rng.integers(0, npts, RANSAC_ITERS)
+        i1 = self.rng.integers(0, npts - 1, RANSAC_ITERS)
+        i1 += i1 >= i0
+        lo, hi = np.minimum(i0, i1), np.maximum(i0, i1)
+        i2 = self.rng.integers(0, npts - 2, RANSAC_ITERS)
+        i2 += i2 >= lo
+        i2 += i2 >= hi
+        q0 = pts[i0]
+        nn = np.cross(pts[i1] - q0, pts[i2] - q0)               # (iters, 3) plane normals
+        ln = np.sqrt((nn * nn).sum(1))
+        ok = ln >= 1e-9                                         # not three points in a line
+        nn[ok] /= ln[ok, None]
+        ok &= np.abs(nn[:, 2]) <= MAX_TILT                      # floor-like: not a board
+        dd = -(nn * q0).sum(1)                                  # plane: nn . x + dd = 0
+        # [x 1] @ [nn dd]^T in float32 (the depth image's own precision; ~1 um at
+        # these ranges against a 4 cm tolerance): about twice as fast as float64
+        ph = np.ones((npts, 4), np.float32)
+        ph[:, :3] = pts
+        planes = np.empty((4, RANSAC_ITERS), np.float32)
+        planes[:3] = nn.T
+        planes[3] = dd
+        cnt = (np.abs(ph @ planes) < PLANE_TOL_M).sum(0)
+        cnt[~ok] = 0
+        j = int(np.argmax(cnt))                                 # the first plane with the most
+        best_n, best_d, best_cnt = nn[j], float(dd[j]), int(cnt[j])
+        if best_cnt < 40:
             return None
         inl = pts[np.abs(pts @ best_n + best_d) < PLANE_TOL_M]
         cen = inl.mean(0)
