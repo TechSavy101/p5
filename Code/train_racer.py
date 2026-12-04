@@ -419,16 +419,20 @@ def main(argv=None):
     ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
-    ap.add_argument("--gate_bonus", type=float, default=20.0, help = "Per Window Passed weight.")
+    ap.add_argument("--gate_bonus", type=float, default=100.0, help = "Per Window Passed weight.")
     ap.add_argument("--progress_weight", type=float, default=10.0, help = "Per metre closer to the next true opening.")
-    ap.add_argument("--crash_penalty", type=float, default=-300.0, help = "Board contact, geofence, floor: episode over.")
-    ap.add_argument("--miss_penalty", type=float, default=-10.0, help = "Crossed a window's plane outside its opening weight.")
+    ap.add_argument("--crash_penalty", type=float, default=-50.0, help = "Board contact, geofence, floor: episode over.")
+    ap.add_argument("--miss_penalty", type=float, default=-30.0, help = "Crossed a window's plane outside its opening weight.")
     ap.add_argument("--finish_bonus", type=float, default=100.0, help = "x (1 - t / max_time_s) on finishing.")
     ap.add_argument("--step_penalty", type=float, default=-.1, help = "Penalty weight for each step.")
     ap.add_argument("--close_call_penalty", type=float, default=-2.0,
                     help="Per-step penalty at board contact, ramping linearly to 0 at the padding.")
     ap.add_argument("--close_call_padding", type=float, default=0.05,
                     help="Metres from a board/stand surface where the close-call penalty starts (0: off).")
+    ap.add_argument("--slow_penalty", type=float, default=-0.5,
+                    help="Per-step penalty when stopped, ramping linearly to 0 at --slow_speed.")
+    ap.add_argument("--slow_speed", type=float, default=0.3,
+                    help="Measured speed (m/s) under which the slow penalty applies (0: off).")
     a = ap.parse_args(argv)
     images = "splat" if a.splat else ("mjx" if a.mjx else None)
     if a.eval:
@@ -445,7 +449,8 @@ def main(argv=None):
     train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
                                      miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty,
                                      close_call_penalty=a.close_call_penalty,
-                                     close_call_padding_m=a.close_call_padding), run_dir, resume=a.resume)
+                                     close_call_padding_m=a.close_call_padding,
+                                     slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed), run_dir, resume=a.resume)
     return 0
 
 

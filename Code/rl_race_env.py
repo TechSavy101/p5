@@ -75,8 +75,10 @@ THE REWARD (RewardConfig; change it in one place and say so)
     gates       gate_bonus for every window passed (the stages are sparse:
                 stage 1 pays only after three windows).
     progress    progress_weight x metres closer to the next TRUE opening
-                (potential-based, so it only guides).
-    crash       crash_penalty (-200, twice the whole race's points), and the
+                (potential-based, so it only guides). On the frame a window
+                is passed it pays the approach to that window and re-bases
+                on the next one: the jump between the two is not charged.
+    crash       crash_penalty (-50, half a gate's bonus), and the
                 episode ends. A crash is:
                   * touching a board or its stand (MuJoCo contact);
                   * leaving the flight box, which the real geofence answers by
@@ -88,6 +90,9 @@ THE REWARD (RewardConfig; change it in one place and say so)
                 of a board or stand surface (the TRUE geometry, exact
                 point-to-box distance): close_call_penalty x (1 - d / padding),
                 0 at the padding boundary, the full penalty at d = 0.
+    slow        every frame the MEASURED speed |v| is under slow_speed_ms:
+                slow_penalty x (1 - |v| / slow_speed_ms), the full penalty
+                when stopped, 0 at the threshold, so hovering costs.
     time        finishing pays finish_bonus x (1 - t / max_time_s), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
@@ -129,21 +134,22 @@ SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop 
 @dataclass
 class RewardConfig:
     score_weight: float = 1.0       # x Wrapper.score() points gained
-    gate_bonus: float = 20.0        # per window passed
+    gate_bonus: float = 100.0       # per window passed
     progress_weight: float = 10.0    # per metre closer to the next true opening
-    crash_penalty: float = -300.0   # board contact, geofence, floor: episode over
+    crash_penalty: float = -50.0    # board contact, geofence, floor: episode over
     miss_penalty: float = -10.0     # crossed a window's plane outside its opening
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing
     step_penalty: float = -1     # per 66.7 ms frame
     close_call_penalty: float = -2.0   # per frame at contact; 0 at close_call_padding_m
     close_call_padding_m: float = 0.15  # drone centre -> nearest board/stand surface
-
+    slow_penalty: float = -0.5      # per frame when stopped; 0 at slow_speed_ms
+    slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
 
 class RaceVecEnv:
     """n_worlds P5 races in one crazyflow Sim, each on its own random layout."""
 
     def __init__(self, n_worlds: int = 4, seed: int = 0, perturb: PerturbConfig = PerturbConfig(),
-                 reward: RewardConfig = RewardConfig(), max_time_s: float = 45.0,
+                 reward: RewardConfig = RewardConfig(), max_time_s: float = 20.0,
                  depth_width: int = 96, device: str = "cpu", images: str = "mjx",
                  splat_backend: str = "auto", contract: Optional[str] = None):
         """images: what perception is handed.
@@ -340,6 +346,7 @@ class RaceVecEnv:
         info: Dict[str, np.ndarray] = {"gates": np.zeros(self.n, int)}
         for w in range(self.n):
             course = self.courses[w]
+            target = course.next_gate                   # the opening self.dist measures to
             for ev in course.update(p0[w], p[w]):
                 if ev.kind == PASSED:
                     reward[w] += rc.gate_bonus
@@ -349,7 +356,13 @@ class RaceVecEnv:
             reward[w] += rc.score_weight * (pts - self.pts[w])
             self.pts[w] = pts
             d = course.distance_to_next(p[w])
-            if d is not None:
+            if target is not None and course.next_gate is not target:
+                # passed it: pay the progress made toward THAT opening, then re-base on the
+                # next one without charging the jump in distance between the two
+                d_old = float(np.linalg.norm(p[w] - target.centre))
+                reward[w] += rc.progress_weight * (self.dist[w] - d_old)
+                self.dist[w] = d if d is not None else 0.0
+            elif d is not None:
                 reward[w] += rc.progress_weight * (self.dist[w] - d)
                 self.dist[w] = d
             complete[w] = course.complete
@@ -358,6 +371,9 @@ class RaceVecEnv:
             if rc.close_call_padding_m > 0 and self.clearance[w] < rc.close_call_padding_m:
                 closeness = 1.0 - max(self.clearance[w], 0.0) / rc.close_call_padding_m
                 reward[w] += rc.close_call_penalty * closeness
+        if rc.slow_speed_ms > 0:                        # hovering costs: penalise low speed
+            speed = np.linalg.norm(v, axis=1)
+            reward += rc.slow_penalty * np.clip(1.0 - speed / rc.slow_speed_ms, 0.0, 1.0)
         reward = np.where(crashed, reward + rc.crash_penalty, reward)
         finished = complete & ~crashed
         reward = np.where(finished, reward + rc.finish_bonus * np.clip(1 - self.t / self.max_time_s, 0, 1),

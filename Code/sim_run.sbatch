@@ -20,7 +20,7 @@
 
 set -eo pipefail
 module load cuda12.6/toolkit/12.6.3          # same toolkit as the P4 job
-PY=${PY:-$HOME/.conda/envs/aerial_robotics/bin/python}
+PY=${PY:-$HOME/.conda/envs/ar_p5/bin/python}
 RUN=${RUN:-racer_${SLURM_JOB_ID:-local_$(date +%Y%m%d-%H%M%S)}}
 export PATH="$(dirname "$PY"):$PATH"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false   # JAX/MJX: allocate GPU memory as needed, not 75% up front
