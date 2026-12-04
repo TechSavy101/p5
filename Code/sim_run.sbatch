@@ -1,11 +1,4 @@
-#   sbatch Code/sim_run.sbatch --worlds 32 --steps 2000000                                 # extra args go to train_racer.py
-#   sbatch Code/sim_run.sbatch --splat                                                     # perception sees the splat (gsplat on this GPU)
-#   python Code/train_racer.py --splat --splat-backend gpu --worlds 2 --steps 64 --rollout 16   # quick GPU check first, on an interactive node
-#   RUN=racer sbatch Code/sim_run.sbatch --resume runs/racer/latest.pkl                    # carry on in runs/racer/
-#   sbatch Code/sim_run.sbatch --eval runs/racer/best.pkl                                  # evaluate a checkpoint
-# Submit from the repo root (the folder with Code/, scene/).
-# Everything for one job lands in runs/<RUN>/ (default racer_<job id>):
-#   progress.csv, latest.pkl, best.pkl, train_log.txt
+#!/bin/bash
 #SBATCH -J p5_train
 #SBATCH -p academic
 #SBATCH --account rbe595
