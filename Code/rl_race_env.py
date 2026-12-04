@@ -71,6 +71,9 @@ an input. Neither are the gate fields of state, which Wrapper.py hides.
 
 THE REWARD (RewardConfig; change it in one place and say so)
 ------------------------------------------------------------
+Each term is computed separately (REWARD_TERMS) and their sum is the reward;
+info["reward_terms"] holds every term's sum over the episode so far, which
+train_racer.py logs per finished episode.
     score       Wrapper.score() points gained this step x score_weight. The
                 stage points are 30 / 25 / 35; take-off's 10 is free and is
                 not counted.
@@ -134,6 +137,9 @@ from race_obs import ACT_DIM, KINDS, OBS_DIM                        # noqa: E402
 from Wrapper import score                                           # noqa: E402  the race's points
 
 CONTROL_HZ = 15
+# the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
+REWARD_TERMS = ("score", "gate", "miss", "progress", "detect", "close_call", "slow", "step",
+                "crash", "finish")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
 # on the way out; behind the unknown window (its run back) and before the finish the
@@ -226,6 +232,8 @@ class RaceVecEnv:
         self.start_rng = np.random.default_rng(seed + 7919)
         self.start_gate = np.zeros(self.n, int)     # legs credited at the episode's start
         self.start_pts = np.zeros(self.n)           # ... and their points (beyond take-off's)
+        # each reward term summed over the current episode, (n, len(REWARD_TERMS))
+        self.ep_terms = np.zeros((self.n, len(REWARD_TERMS)))
         self.splat = None
         if images == "splat":
             from splat_worlds import SplatWorlds
@@ -280,6 +288,7 @@ class RaceVecEnv:
             self.racers[w].leg = k
             self.start_gate[w] = k
             self.detects[w] = {}
+            self.ep_terms[w] = 0.0
             self.t[w] = 0.0
             self.pts[w] = score(spec, k)[0]
             self.start_pts[w] = self.pts[w] - score(spec, 0)[0]
@@ -447,7 +456,9 @@ class RaceVecEnv:
         outside = np.any(p < ce.BOX_MIN, axis=1) | np.any(p > ce.BOX_MAX, axis=1)
         low = p[:, 2] < floor + 0.10
         crashed = touched | outside | low
-        reward = np.full(self.n, rc.step_penalty, dtype=float)
+        # every term separately (n,), summed into the reward below and logged per episode
+        T = {k: np.zeros(self.n) for k in REWARD_TERMS}
+        T["step"][:] = rc.step_penalty
         complete = np.zeros(self.n, bool)
         info: Dict[str, np.ndarray] = {"gates": np.zeros(self.n, int),
                                        "start_gate": self.start_gate.copy(),
@@ -457,45 +468,50 @@ class RaceVecEnv:
             target = course.next_gate                   # the opening self.dist measures to
             for ev in course.update(p0[w], p[w]):
                 if ev.kind == PASSED:
-                    reward[w] += rc.gate_bonus
+                    T["gate"][w] += rc.gate_bonus
                 elif ev.kind == MISSED:
-                    reward[w] += rc.miss_penalty
+                    T["miss"][w] += rc.miss_penalty
             pts = score(self.specs[w], course.passed)[0]
-            reward[w] += rc.score_weight * (pts - self.pts[w])
+            T["score"][w] = rc.score_weight * (pts - self.pts[w])
             self.pts[w] = pts
             d = course.distance_to_next(p[w])
             if target is not None and course.next_gate is not target:
                 # passed it: pay the progress made toward THAT opening, then re-base on the
                 # next one without charging the jump in distance between the two
                 d_old = float(np.linalg.norm(p[w] - target.centre))
-                reward[w] += rc.progress_weight * (self.dist[w] - d_old)
+                T["progress"][w] = rc.progress_weight * (self.dist[w] - d_old)
                 self.dist[w] = d if d is not None else 0.0
             elif d is not None:
-                reward[w] += rc.progress_weight * (self.dist[w] - d)
+                T["progress"][w] = rc.progress_weight * (self.dist[w] - d)
                 self.dist[w] = d
             complete[w] = course.complete
             info["gates"][w] = course.passed
             self.clearance[w] = self._clearance(w, p[w])
             if rc.close_call_padding_m > 0 and self.clearance[w] < rc.close_call_padding_m:
                 closeness = 1.0 - max(self.clearance[w], 0.0) / rc.close_call_padding_m
-                reward[w] += rc.close_call_penalty * closeness
+                T["close_call"][w] = rc.close_call_penalty * closeness
         if rc.slow_speed_ms > 0:                        # hovering costs: penalise low speed
             speed = np.linalg.norm(v, axis=1)
-            reward += rc.slow_penalty * np.clip(1.0 - speed / rc.slow_speed_ms, 0.0, 1.0)
-        reward = np.where(crashed, reward + rc.crash_penalty, reward)
+            T["slow"] = rc.slow_penalty * np.clip(1.0 - speed / rc.slow_speed_ms, 0.0, 1.0)
+        T["crash"] = np.where(crashed, rc.crash_penalty, 0.0)
         finished = complete & ~crashed
-        reward = np.where(finished, reward + rc.finish_bonus * np.clip(1 - self.t / self.max_time_s, 0, 1),
-                          reward)
+        T["finish"] = np.where(finished, rc.finish_bonus * np.clip(1 - self.t / self.max_time_s, 0, 1), 0.0)
         terminated = crashed | complete
         truncated = ~terminated & (self.t >= self.max_time_s)
 
         # 4. perception and the next observation
-        reward += self._perceive(~terminated, p, v, yaw)        # pays for detections
+        T["detect"] = self._perceive(~terminated, p, v, yaw)    # pays for detections
+        terms = np.stack([T[k] for k in REWARD_TERMS], axis=1)
+        reward = terms.sum(axis=1)
+        self.ep_terms += terms
         obs = self._obs(p, v, yaw)
 
         info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
                     touched=touched, outside=outside, low=low, clearance=self.clearance.copy(),
                     detected=self.seen.copy())
+        # each term's sum over the episode so far (read it for the worlds that ended: they
+        # are reset below); summed over REWARD_TERMS it is the episode's return
+        info["reward_terms"] = self.ep_terms.copy()
         done = terminated | truncated
         if done.any():
             info["final_obs"] = obs.copy()

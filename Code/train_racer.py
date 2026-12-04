@@ -37,7 +37,9 @@ Logs: runs/<run>/progress.csv, one row per update:
   * the mean return of the episodes that ended;
   * completion and crash rates;
   * mean Wrapper.score() points;
-  * the mean time of the completed runs.
+  * the mean time of the completed runs;
+  * r_<term>: each reward term's mean per episode (rl_race_env.REWARD_TERMS), which
+    add up to the return: where the return comes from (also printed each update).
 With --random_start, points and gates count only what each episode flew (the
 legs credited at its start are taken off); complete and finish time still
 include runs that began partway along.
@@ -69,7 +71,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from crazyflow_env import PerturbConfig                     # noqa: E402
-from rl_race_env import ACT_DIM, OBS_DIM, RaceVecEnv, RewardConfig   # noqa: E402
+from rl_race_env import ACT_DIM, OBS_DIM, REWARD_TERMS, RaceVecEnv, RewardConfig   # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -287,14 +289,24 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     T, N = cfg.rollout, cfg.worlds
     ep_ret = np.zeros(N)
     best = -np.inf
-    recent = []                                     # finished episodes: (return, points, time, complete, crash, gates)
+    recent = []                                     # finished episodes: (return, points, time, complete,
+                                                    # crash, gates, reward terms (len(REWARD_TERMS),))
     log_path = os.path.join(run_dir, "progress.csv")
+    header = (["update", "steps", "fps", "episodes", "return", "points", "complete_pct",
+               "crash_pct", "finish_time_s", "gates_mean", "gates_max", "pg", "vf", "kl", "clipfrac", "std"]
+              + ["r_%s" % k for k in REWARD_TERMS])
     new_log = not os.path.exists(log_path) or not resume
+    if not new_log:
+        with open(log_path, newline="") as fh0:
+            old_header = next(csv.reader(fh0), None)
+        if old_header != header:                    # an older log's columns: keep it aside
+            os.replace(log_path, log_path.replace(".csv", "_old.csv"))
+            print("progress.csv had other columns: moved to progress_old.csv, starting a new one")
+            new_log = True
     fh = open(log_path, "w" if new_log else "a", newline="")
     writer = csv.writer(fh)
     if new_log:
-        writer.writerow(["update", "steps", "fps", "episodes", "return", "points", "complete_pct",
-                         "crash_pct", "finish_time_s", "gates_mean", "gates_max", "pg", "vf", "kl", "clipfrac", "std"])
+        writer.writerow(header)
     update = 0
     try:
         while done_steps < cfg.total_steps:
@@ -320,7 +332,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                     # like with like (no change without --random_start)
                     recent.append((ep_ret[w], info["points"][w] - info["start_points"][w], info["time_s"][w],
                                    bool(info["complete"][w]), bool(info["crashed"][w]),
-                                   int(info["gates"][w] - info["start_gate"][w])))
+                                   int(info["gates"][w] - info["start_gate"][w]),
+                                   info["reward_terms"][w].copy()))
                     ep_ret[w] = 0.0
                     n_ep += 1
                 obs = obs2
@@ -337,17 +350,21 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             crash = np.array([e[4] for e in recent]) if recent else np.zeros(1)
             ft = np.array([e[2] for e in recent if e[3]])
             gates = np.array([e[5] for e in recent]) if recent else np.zeros(1)   # legs passed, every episode
+            # each reward term's mean per finished episode: they add up to `return`
+            terms = (np.mean([e[6] for e in recent], axis=0) if recent
+                     else np.zeros(len(REWARD_TERMS)))
             std = float(np.exp(np.asarray(agent.params["params"]["log_std"])).mean())
             row = [update, done_steps, round(fps, 1), n_ep, round(R.mean(), 2), round(P.mean(), 2),
                    round(100 * comp.mean(), 1), round(100 * crash.mean(), 1),
                    round(ft.mean(), 2) if len(ft) else "", round(gates.mean(), 2), int(gates.max()), round(stats["pg"], 4), round(stats["vf"], 3),
-                   round(stats["kl"], 4), round(stats["clipfrac"], 3), round(std, 3)]
+                   round(stats["kl"], 4), round(stats["clipfrac"], 3), round(std, 3)] +                 [round(float(x), 2) for x in terms]
             writer.writerow(row)
             fh.flush()
             print("upd %4d  steps %8d  %5.0f fps | return %7.1f  points %5.1f  complete %5.1f%%  "
                   "crash %5.1f%%  finish %s | kl %.4f std %.2f | gates %.2f (max %d)"
                   % (update, done_steps, fps, R.mean(), P.mean(), 100 * comp.mean(), 100 * crash.mean(),
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
+            print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
             agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
             # best: most points, then fastest finishes
             if recent:
@@ -518,6 +535,9 @@ def main(argv=None):
     ap.add_argument("--random_start_prob", type=float, default=PPOConfig.random_start_prob,
                     help="with --random_start: the fraction of episodes that start randomly; "
                          "the rest start at the layout's start")
+    ap.add_argument("--init_log_std", type=float, default=PPOConfig.init_log_std,
+                    help="the policy's starting log std (exploration noise std = exp of it: "
+                         "-0.5 -> 0.61, -1.0 -> 0.37); new runs only, --resume keeps the checkpoint's")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
@@ -565,7 +585,8 @@ def main(argv=None):
     cfg = PPOConfig(worlds=a.worlds, total_steps=a.steps, rollout=a.rollout, lr=a.lr, seed=a.seed,
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
                     splat_backend=a.splat_backend or "auto",
-                    random_start=a.random_start, random_start_prob=a.random_start_prob)
+                    random_start=a.random_start, random_start_prob=a.random_start_prob,
+                    init_log_std=a.init_log_std)
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
