@@ -109,7 +109,7 @@ train_racer.py logs per finished episode.
                 stage points are 30 / 25 / 35; take-off's 10 is free and is
                 not counted.
     gates       gate_bonus x k for the course's k-th window (k = 1, 2, ...: 250,
-                500, 750 ... at gate_bonus 250), so each window is worth more
+                500, 750 ... at gate_bonus 250; 0 turns it off), so each window is worth more
                 than the last and a crash late forfeits more; flat gate_bonus
                 per window with gate_bonus_ramp=False. k is the window's place
                 in the COURSE, so a random start's first window still pays its
@@ -197,6 +197,10 @@ START_AFTER_M = 0.15            # at least this far past the previous opening's 
 START_CLEAR_M = 0.15            # drone centre at least this far from every board / stand
 START_YAW_JITTER_DEG = 10.0     # +- on the yaw that faces the next window
 START_TRIES = 50                # samples before falling back on the layout's start
+# random_start_focus: the legs whose approach a focused start is placed before, where the
+# racer crashes most: the unknown window, its run back (the turnaround), and the first
+# gate back after it
+FOCUS_LEG_NAMES = ("window", "window_back", "gate_3_back")
 LOOK_BEYOND_M = 1.0             # face a point this far past the next window (flyby's rule)
 SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop ticks every 6
 
@@ -268,6 +272,7 @@ class RaceVecEnv:
                  depth_width: int = 96, device: str = "cpu", images: str = "mjx",
                  splat_backend: str = "auto", contract: Optional[str] = None,
                  random_start: bool = False, random_start_prob: float = 1.0,
+                 random_start_focus: float = 0.0,
                  noise: LayoutNoise = LayoutNoise()):
         """images: what perception is handed.
              "mjx"    depth from MJX ray casting against the MuJoCo boards, depth_width
@@ -285,6 +290,9 @@ class RaceVecEnv:
             the racer and the points begin there (see _random_start), so no reward is
             paid for them. info["start_gate"] / info["start_points"]: the legs and points
             credited at each episode's start (0 from the layout's start).
+        random_start_focus: the fraction of random starts placed on the stretch before one
+            of FOCUS_LEG_NAMES (the window, the turnaround behind it, the first gate back),
+            one of them drawn uniformly; the rest are drawn over the whole path.
         """
         if images not in ("mjx", "splat", "noise"):
             raise ValueError("images %r: mjx, splat or noise" % images)
@@ -347,6 +355,7 @@ class RaceVecEnv:
         self._seed = seed
         self.random_start = bool(random_start)
         self.random_start_prob = float(random_start_prob)
+        self.random_start_focus = float(random_start_focus)
         self.start_rng = np.random.default_rng(seed + 7919)
         self.start_gate = np.zeros(self.n, int)     # legs credited at the episode's start
         self.start_pts = np.zeros(self.n)           # ... and their points (beyond take-off's)
@@ -476,7 +485,9 @@ class RaceVecEnv:
         """A start partway along world w's reference path: (position, yaw, next leg), or
         None if no sample passes the checks (the layout's start is used then).
 
-        A point is drawn uniformly by arc length over the outbound and return paths.
+        A point is drawn uniformly by arc length over the outbound and return paths
+        (with probability random_start_focus, over the stretch before one of
+        FOCUS_LEG_NAMES only, for the first half of the tries).
         The next leg is the first whose opening the path reaches after that point
         (outbound legs on the outbound path, the run back and the finish on the
         return). The point must be START_BEFORE_M[kind] before that opening's plane,
@@ -494,8 +505,16 @@ class RaceVecEnv:
             j = int(np.argmin(np.linalg.norm(path.pts - leg.centre, axis=1)))
             s_leg.append(s0 + float(path.cum[j]))
         total = out.length + ret.length
-        for _ in range(START_TRIES):
-            s = float(self.start_rng.uniform(0.0, total))
+        lo, hi = 0.0, total
+        focus = [i for i, l in enumerate(legs) if l.name in FOCUS_LEG_NAMES]
+        if focus and self.start_rng.random() < self.random_start_focus:
+            # a focused start: on the stretch between the previous opening and this one
+            k = int(self.start_rng.choice(focus))
+            lo, hi = (s_leg[k - 1] if k > 0 else 0.0), s_leg[k]
+        for i in range(START_TRIES):
+            if i == START_TRIES // 2:
+                lo, hi = 0.0, total                         # a focused stretch too tight: anywhere
+            s = float(self.start_rng.uniform(lo, hi))
             p = out.at(s) if s < out.length else ret.at(s - out.length)
             k = next((i for i, sl in enumerate(s_leg) if sl > s), None)
             if k is None:
@@ -671,7 +690,7 @@ class RaceVecEnv:
             for ev in course.update(p0[w], p[w]):
                 if ev.kind == PASSED:
                     k = ev.index + 1 if rc.gate_bonus_ramp else 1   # the course's k-th window
-                    T["gate"][w] += rc.gate_bonus + (50*k)
+                    T["gate"][w] += rc.gate_bonus * k               # 0 turns the bonus off
                 elif ev.kind == MISSED:
                     T["miss"][w] += rc.miss_penalty
             pts = score(self.specs[w], course.passed)[0]

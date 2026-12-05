@@ -20,11 +20,19 @@ cd "${SLURM_SUBMIT_DIR:-$PWD}"
 echo "node: $(hostname)   job: ${SLURM_JOB_ID:-local}   run: runs/$RUN   args: $*"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 "$PY" -c "import jax; print('jax', jax.__version__, jax.devices())" || true
-echo "sw - 1, gb - 100, pw - 50, crash_p - -300, --miss_p - -10 --finish_bonus = 1000, step_p - .05, --close_call_penalty = 0.0"
+# Reward, Swift-style (Kaufmann et al. 2023): progress dominates, no per-window bonus,
+# a small facing term, a crash that costs a real share of the return. Random starts
+# never fall below 25%, and half of them are placed before the unknown window, the
+# turnaround behind it, or the first gate back, where the racer crashes most.
+# Arguments given to sbatch ("$@") come last and override any of these.
+REWARD="--score_weight 1 --gate_bonus 0 --progress_weight 100 --crash_penalty -500 --miss_penalty -10 --finish_bonus 1000 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0.5"
+STARTS="--random_start --random_start_prob 0.5 --random_start_min_prob 0.25 --random_start_focus 0.5"
+echo "reward: $REWARD"
+echo "starts: $STARTS"
 OUT="runs/$RUN"
 mkdir -p "$OUT"
 set +e
-"$PY" Code/train_racer.py --score_weight 1 --gate_bonus 100 --progress_weight 50 --crash_penalty -300 --miss_penalty -10 --finish_bonus 1000 --step_penalty -.05 --close_call_penalty 0.0 --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
+"$PY" Code/train_racer.py $REWARD $STARTS --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
 STATUS=${PIPESTATUS[0]}
 set -e
 

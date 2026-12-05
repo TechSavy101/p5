@@ -116,7 +116,9 @@ class PPOConfig:
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
     random_start_prob: float = 0.0   # ... this often; the rest start at the layout's start (0: always the start)
-    random_start_decay_steps: int = 0  # ... falling linearly from random_start_prob to 0 over this many env steps (0: constant)
+    random_start_decay_steps: int = 0  # ... falling linearly from random_start_prob to random_start_min_prob over this many env steps (0: constant)
+    random_start_min_prob: float = 0.0  # ... the floor the decay stops at
+    random_start_focus: float = 0.0     # ... the fraction of random starts before the window, the turnaround and the first gate back
 
 
 class RunningMeanStd:
@@ -302,6 +304,7 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
                       reward=reward, max_time_s=cfg.max_time_s, depth_width=cfg.depth_width,
                       images=cfg.images, splat_backend=cfg.splat_backend,
                       random_start=cfg.random_start, random_start_prob=cfg.random_start_prob,
+                      random_start_focus=cfg.random_start_focus,
                       noise=LayoutNoise(pos_m=cfg.noise_pos_m, z_m=cfg.noise_z_m, yaw_deg=cfg.noise_yaw_deg,
                                         jitter_m=cfg.noise_jitter_m,
                                         jitter_yaw_deg=cfg.noise_jitter_yaw_deg))
@@ -309,11 +312,12 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
 
 def random_start_prob(cfg: PPOConfig, steps: int) -> float:
     """The fraction of episodes that start randomly after `steps` env steps:
-    cfg.random_start_prob, falling linearly to 0 at cfg.random_start_decay_steps
-    (constant when that is 0)."""
+    cfg.random_start_prob, falling linearly to cfg.random_start_min_prob at
+    cfg.random_start_decay_steps and staying there (constant when that is 0)."""
     if cfg.random_start_decay_steps <= 0:
         return cfg.random_start_prob
-    return cfg.random_start_prob * max(0.0, 1.0 - steps / cfg.random_start_decay_steps)
+    lo = min(cfg.random_start_min_prob, cfg.random_start_prob)
+    return lo + (cfg.random_start_prob - lo) * max(0.0, 1.0 - steps / cfg.random_start_decay_steps)
 
 
 def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir: str, resume=None):
@@ -597,6 +601,12 @@ def main(argv=None):
                     help="with --random_start: lower the random-start fraction linearly from "
                          "--random_start_prob to 0 over this many env steps (default: --steps, "
                          "so it reaches 0 at the end of the run; 0: keep it constant)")
+    ap.add_argument("--random_start_min_prob", type=float, default=PPOConfig.random_start_min_prob,
+                    help="with --random_start: the floor the decay stops at, so random starts "
+                         "never stop entirely")
+    ap.add_argument("--random_start_focus", type=float, default=PPOConfig.random_start_focus,
+                    help="with --random_start: the fraction of random starts placed before the "
+                         "unknown window, the turnaround behind it, or the first gate back")
     ap.add_argument("--init_log_std", type=float, default=PPOConfig.init_log_std,
                     help="the policy's starting log std (exploration noise std = exp of it: "
                          "-0.5 -> 0.61, -1.0 -> 0.37); new runs only, --resume keeps the checkpoint's")
@@ -633,7 +643,7 @@ def main(argv=None):
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
     ap.add_argument("--gate_bonus", type=float, default=100.0,
-                    help="Window bonus: x k for the course's k-th window (1st 100, 2nd 200, ...), "
+                    help="Window bonus: x k for the course's k-th window (1st 100, 2nd 200, ...; 0: off), "
                          "or the same for every window with --flat_gate_bonus.")
     ap.add_argument("--flat_gate_bonus", action="store_true",
                     help="pay --gate_bonus for every window instead of growing it with each one")
@@ -674,6 +684,8 @@ def main(argv=None):
                     random_start=a.random_start, random_start_prob=a.random_start_prob,
                     random_start_decay_steps=int(a.steps if a.random_start_decay_steps is None
                                                  else a.random_start_decay_steps),
+                    random_start_min_prob=a.random_start_min_prob,
+                    random_start_focus=a.random_start_focus,
                     init_log_std=a.init_log_std,
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw)
@@ -684,8 +696,11 @@ def main(argv=None):
     if cfg.random_start:
         print("random starts: %.0f%% of episodes begin partway along the reference path"
               % (100 * cfg.random_start_prob)
-              + (", falling linearly to 0%% by step %d" % cfg.random_start_decay_steps
-                 if cfg.random_start_decay_steps > 0 else ""))
+              + (", falling linearly to %.0f%% by step %d"
+                 % (100 * cfg.random_start_min_prob, cfg.random_start_decay_steps)
+                 if cfg.random_start_decay_steps > 0 else "")
+              + ("; %.0f%% of them before the window, the turnaround or the first gate back"
+                 % (100 * cfg.random_start_focus) if cfg.random_start_focus > 0 else ""))
     train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, gate_bonus_ramp=not a.flat_gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
                                      miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty,
                                      close_call_penalty=a.close_call_penalty,
