@@ -26,18 +26,24 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # never fall below 25%, and half of them are placed before the unknown window, the
 # turnaround behind it, or the first gate back, where the racer crashes most.
 # Arguments given to sbatch ("$@") come last and override any of these.
-REWARD="--score_weight 1 --gate_bonus 0 --progress_weight 100 --crash_penalty -500 --miss_penalty -10 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0.5 --accel_penalty -0.01 --action_rate_penalty -0.2"
+REWARD="--score_weight 1 --gate_bonus 0 --progress_weight 100 --crash_penalty -500 --miss_penalty -10 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --accel_penalty -0.01 --action_rate_penalty -0.2"
 STARTS="--random_start --random_start_prob 0.5 --random_start_min_prob 0.25 --random_start_focus 0.5"
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
 NOISE="--init_log_std -1.0 --final_log_std -1.6"
+# Reward schedule: over the first half of the run each term below moves linearly from
+# its _start value to the value in REWARD: jerk penalties 0 -> full (learn to pass the
+# gates first, then fly smoothly), crash -250 -> -500, facing 0.5 -> 0 (a guide early,
+# off at the end). best.pkl is then chosen by race points, not return.
+SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -250 --align_weight_start 0.5"
 echo "reward: $REWARD"
+echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"
 echo "starts: $STARTS"
 OUT="runs/$RUN"
 mkdir -p "$OUT"
 set +e
-"$PY" Code/train_racer.py $REWARD $STARTS $NOISE --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
+"$PY" Code/train_racer.py $REWARD $SCHEDULE $STARTS $NOISE --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
 STATUS=${PIPESTATUS[0]}
 set -e
 

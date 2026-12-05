@@ -55,7 +55,8 @@ With --random_start, points and gates count only what each episode flew (the
 legs credited at its start are taken off); complete and finish time still
 include runs that began partway along.
 Checkpoints: latest.pkl every update, best.pkl at the highest mean return of the
-last 200 episodes (--best_by points: the highest smoothed (points, -time)).
+last 200 episodes, or with a reward schedule (--*_start) or --best_by points the highest
+smoothed (points, -time).
 """
 from __future__ import annotations
 
@@ -69,7 +70,7 @@ import math
 import pickle
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace as dc_replace
 from typing import Optional, Sequence
 
 import jax
@@ -104,7 +105,14 @@ class PPOConfig:
     hidden: Sequence[int] = (128, 128)
     init_log_std: float = -0.5
     final_log_std: Optional[float] = None   # set: log std scheduled (not learned), linear from init_log_std to this
-    best_by: str = "return"                 # best.pkl: "return" (all reward terms) or "points" (then time)
+    best_by: str = "auto"                   # best.pkl: "return", "points" (then time), or "auto": points when a reward schedule runs, else return
+    # reward schedule: each term set here starts at this value and moves linearly to its
+    # RewardConfig value (the usual flag) by reward_ramp_steps env steps (None: fixed)
+    accel_penalty_start: Optional[float] = None
+    action_rate_penalty_start: Optional[float] = None
+    crash_penalty_start: Optional[float] = None
+    align_weight_start: Optional[float] = None
+    reward_ramp_steps: int = 0              # 0: half of total_steps
     log_std_decay_steps: int = 0            # ... over this many env steps, then held (0: total_steps)
     seed: int = 0
     max_time_s: float = 20.0
@@ -332,6 +340,27 @@ def set_log_std(agent: "PPO", value: float):
     agent.params = type(p)({**p, "params": inner})
 
 
+SCHEDULED_TERMS = ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight")
+
+
+def reward_schedule(cfg: PPOConfig) -> dict:
+    """{RewardConfig field: start value} for the terms cfg schedules."""
+    return {k: getattr(cfg, k + "_start") for k in SCHEDULED_TERMS
+            if getattr(cfg, k + "_start") is not None}
+
+
+def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int) -> RewardConfig:
+    """The reward after `steps` env steps: each scheduled term linear from its start value
+    to its value in `final` over cfg.reward_ramp_steps (half of cfg.total_steps when 0),
+    then held; every other term as in `final`."""
+    sched = reward_schedule(cfg)
+    if not sched:
+        return final
+    span = cfg.reward_ramp_steps if cfg.reward_ramp_steps > 0 else cfg.total_steps // 2
+    f = min(1.0, steps / max(span, 1))
+    return dc_replace(final, **{k: v0 + f * (getattr(final, k) - v0) for k, v0 in sched.items()})
+
+
 def random_start_prob(cfg: PPOConfig, steps: int) -> float:
     """The fraction of episodes that start randomly after `steps` env steps:
     cfg.random_start_prob, falling linearly to cfg.random_start_min_prob at
@@ -361,6 +390,9 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     T, N = cfg.rollout, cfg.worlds
     ep_ret = np.zeros(N)
     best = -np.inf
+    sched = reward_schedule(cfg)                    # {term: start value}, empty: fixed weights
+    # a scheduled reward makes returns from different updates incomparable: judge by points
+    best_by = cfg.best_by if cfg.best_by != "auto" else ("points" if sched else "return")
     recent = []                                     # finished episodes: (return, points, time, complete,
                                                     # crash, gates, reward terms (len(REWARD_TERMS),))
     log_path = os.path.join(run_dir, "progress.csv")
@@ -387,6 +419,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                 env.random_start_prob = random_start_prob(cfg, done_steps)
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
+            if sched:                                   # this rollout's reward weights
+                env.rcfg = scheduled_reward(cfg, reward, done_steps)
             buf = {k: np.zeros((T, N) + s, np.float32) for k, s in
                    (("obs", (OBS_DIM,)), ("priv", (PRIV_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
                     ("rew", ()), ("done", ()))}
@@ -446,12 +480,14 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 print("          random starts now %.1f%%" % (100 * env.random_start_prob))
+            if sched:
+                print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
             agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
             # best: the highest mean return of the last 200 episodes (every reward term), or
             # with best_by="points" the most points, then the fastest finishes
             if recent:
-                key = (R.mean() if cfg.best_by == "return"
+                key = (R.mean() if best_by == "return"
                        else P.mean() - (0.01 * ft.mean() if len(ft) else 1.0))
                 if key > best:
                     best = key
@@ -643,9 +679,17 @@ def main(argv=None):
                          "--log_std_decay_steps, then holds")
     ap.add_argument("--log_std_decay_steps", type=float, default=0,
                     help="with --final_log_std: env steps to reach it (default 0: --steps)")
-    ap.add_argument("--best_by", choices=("return", "points"), default=PPOConfig.best_by,
+    ap.add_argument("--best_by", choices=("auto", "return", "points"), default=PPOConfig.best_by,
                     help="what best.pkl keeps: the highest mean episode return over the last 200 "
-                         "episodes (every reward term), or the most race points, then fastest finishes")
+                         "episodes (every reward term), or the most race points, then fastest finishes; "
+                         "auto (default): points when a reward schedule runs, else return")
+    for k in ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight"):
+        ap.add_argument("--%s_start" % k, type=float, default=None,
+                        help="schedule --%s: start at this value and move linearly to --%s "
+                             "by --reward_ramp_steps (default: fixed)" % (k, k))
+    ap.add_argument("--reward_ramp_steps", type=float, default=0,
+                    help="env steps over which the --*_start terms reach their values "
+                         "(default 0: half of --steps), then hold")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
@@ -733,6 +777,11 @@ def main(argv=None):
                     random_start_focus=a.random_start_focus,
                     init_log_std=a.init_log_std, final_log_std=a.final_log_std,
                     log_std_decay_steps=int(a.log_std_decay_steps), best_by=a.best_by,
+                    accel_penalty_start=a.accel_penalty_start,
+                    action_rate_penalty_start=a.action_rate_penalty_start,
+                    crash_penalty_start=a.crash_penalty_start,
+                    align_weight_start=a.align_weight_start,
+                    reward_ramp_steps=int(a.reward_ramp_steps),
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw)
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole)
