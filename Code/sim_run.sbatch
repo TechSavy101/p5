@@ -26,7 +26,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # never fall below 25%, and half of them are placed before the unknown window, the
 # turnaround behind it, or the first gate back, where the racer crashes most.
 # Arguments given to sbatch ("$@") come last and override any of these.
-REWARD="--score_weight 1 --gate_bonus 0 --progress_weight 100 --crash_penalty -500 --miss_penalty -10 --finish_bonus 1000 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0.5 --accel_penalty -0.01 --action_rate_penalty -0.2"
+REWARD="--score_weight 1 --gate_bonus 0 --progress_weight 100 --crash_penalty -500 --miss_penalty -10 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0.5 --accel_penalty -0.01 --action_rate_penalty -0.2"
 STARTS="--random_start --random_start_prob 0.5 --random_start_min_prob 0.25 --random_start_focus 0.5"
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).

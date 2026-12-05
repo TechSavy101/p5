@@ -152,7 +152,7 @@ train_racer.py logs per finished episode.
                 opening than its best so far; passing a window starts afresh.
                 stall_penalty is paid then (0 by default: losing the gates
                 still to come is the cost).
-    time        finishing pays finish_bonus x (1 - t / max_time_s), on top of
+    time        finishing pays max(finish_bonus_min, finish_bonus x (1 - t / max_time_s)), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
 """
@@ -260,6 +260,7 @@ class RewardConfig:
     crash_penalty: float = -50.0    # board contact, geofence, floor: episode over
     miss_penalty: float = -10.0     # crossed a window's plane outside its opening
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing
+    finish_bonus_min: float = 0.0   # ... but never less than this, however slow the finish
     step_penalty: float = -1     # per 66.7 ms frame
     close_call_penalty: float = -2.0   # per frame at contact; 0 at close_call_padding_m
     close_call_padding_m: float = 0.06  # collision sphere -> nearest board/stand surface (a centred pass: gates 0.149, window 0.099)
@@ -734,7 +735,8 @@ class RaceVecEnv:
             T["slow"] = rc.slow_penalty * np.clip(1.0 - speed / rc.slow_speed_ms, 0.0, 1.0)
         T["crash"] = np.where(crashed, rc.crash_penalty, 0.0)
         finished = complete & ~crashed
-        T["finish"] = np.where(finished, rc.finish_bonus * np.clip(1 - self.t / self.max_time_s, 0, 1), 0.0)
+        T["finish"] = np.where(finished, np.maximum(rc.finish_bonus_min,
+                                                    rc.finish_bonus * np.clip(1 - self.t / self.max_time_s, 0, 1)), 0.0)
         # a stall: stall_s without getting stall_min_m closer to the next opening than its
         # best so far. It ends the episode as a failure (terminated, not bootstrapped), so
         # hovering or wandering forfeits the gates still to come

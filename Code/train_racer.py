@@ -687,6 +687,9 @@ def main(argv=None):
     ap.add_argument("--crash_penalty", type=float, default=-50.0, help = "Board contact, geofence, floor: episode over.")
     ap.add_argument("--miss_penalty", type=float, default=-30.0, help = "Crossed a window's plane outside its opening weight.")
     ap.add_argument("--finish_bonus", type=float, default=100.0, help = "x (1 - t / max_time_s) on finishing.")
+    ap.add_argument("--finish_bonus_min", type=float, default=RewardConfig.finish_bonus_min,
+                    help="The least a finish pays, however slow: the bonus is "
+                         "max(this, --finish_bonus x (1 - t / max_time)).")
     ap.add_argument("--step_penalty", type=float, default=-.1, help = "Penalty weight for each step.")
     ap.add_argument("--close_call_penalty", type=float, default=0,
                     help="Per-step penalty at board contact, ramping linearly to 0 at the padding.")
@@ -749,7 +752,7 @@ def main(argv=None):
               % (math.exp(cfg.init_log_std), math.exp(cfg.final_log_std),
                  cfg.log_std_decay_steps or cfg.total_steps))
     train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, gate_bonus_ramp=not a.flat_gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
-                                     miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty,
+                                     miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, finish_bonus_min=a.finish_bonus_min, step_penalty = a.step_penalty,
                                      close_call_penalty=a.close_call_penalty,
                                      close_call_padding_m=a.close_call_padding,
                                      slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
