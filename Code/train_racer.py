@@ -116,6 +116,7 @@ class PPOConfig:
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
     random_start_prob: float = 0.0   # ... this often; the rest start at the layout's start (0: always the start)
+    random_start_decay_steps: int = 0  # ... falling linearly from random_start_prob to 0 over this many env steps (0: constant)
 
 
 class RunningMeanStd:
@@ -306,6 +307,15 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
                                         jitter_yaw_deg=cfg.noise_jitter_yaw_deg))
 
 
+def random_start_prob(cfg: PPOConfig, steps: int) -> float:
+    """The fraction of episodes that start randomly after `steps` env steps:
+    cfg.random_start_prob, falling linearly to 0 at cfg.random_start_decay_steps
+    (constant when that is 0)."""
+    if cfg.random_start_decay_steps <= 0:
+        return cfg.random_start_prob
+    return cfg.random_start_prob * max(0.0, 1.0 - steps / cfg.random_start_decay_steps)
+
+
 def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir: str, resume=None):
     os.makedirs(run_dir, exist_ok=True)
     agent = PPO(cfg)
@@ -347,6 +357,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     try:
         while done_steps < cfg.total_steps:
             t0 = time.time()
+            if cfg.random_start and cfg.random_start_decay_steps > 0:
+                env.random_start_prob = random_start_prob(cfg, done_steps)
             buf = {k: np.zeros((T, N) + s, np.float32) for k, s in
                    (("obs", (OBS_DIM,)), ("priv", (PRIV_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
                     ("rew", ()), ("done", ()))}
@@ -404,6 +416,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                   "crash %5.1f%%  stall %5.1f%%  finish %s | kl %.4f std %.2f | gates %.2f (max %d)"
                   % (update, done_steps, fps, R.mean(), P.mean(), 100 * comp.mean(), 100 * crash.mean(), 100 * stall.mean(),
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
+            if cfg.random_start and cfg.random_start_decay_steps > 0:
+                print("          random starts now %.1f%%" % (100 * env.random_start_prob))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
             agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
             # best: most points, then fastest finishes
@@ -579,6 +593,10 @@ def main(argv=None):
     ap.add_argument("--random_start_prob", type=float, default=PPOConfig.random_start_prob,
                     help="with --random_start: the fraction of episodes that start randomly; "
                          "the rest start at the layout's start")
+    ap.add_argument("--random_start_decay_steps", type=float, default=None,
+                    help="with --random_start: lower the random-start fraction linearly from "
+                         "--random_start_prob to 0 over this many env steps (default: --steps, "
+                         "so it reaches 0 at the end of the run; 0: keep it constant)")
     ap.add_argument("--init_log_std", type=float, default=PPOConfig.init_log_std,
                     help="the policy's starting log std (exploration noise std = exp of it: "
                          "-0.5 -> 0.61, -1.0 -> 0.37); new runs only, --resume keeps the checkpoint's")
@@ -614,7 +632,11 @@ def main(argv=None):
     ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
-    ap.add_argument("--gate_bonus", type=float, default=100.0, help = "Per Window Passed weight.")
+    ap.add_argument("--gate_bonus", type=float, default=100.0,
+                    help="Window bonus: x k for the course's k-th window (1st 100, 2nd 200, ...), "
+                         "or the same for every window with --flat_gate_bonus.")
+    ap.add_argument("--flat_gate_bonus", action="store_true",
+                    help="pay --gate_bonus for every window instead of growing it with each one")
     ap.add_argument("--progress_weight", type=float, default=10.0, help = "Per metre closer to the next true opening.")
     ap.add_argument("--crash_penalty", type=float, default=-50.0, help = "Board contact, geofence, floor: episode over.")
     ap.add_argument("--miss_penalty", type=float, default=-30.0, help = "Crossed a window's plane outside its opening weight.")
@@ -622,8 +644,9 @@ def main(argv=None):
     ap.add_argument("--step_penalty", type=float, default=-.1, help = "Penalty weight for each step.")
     ap.add_argument("--close_call_penalty", type=float, default=-2.0,
                     help="Per-step penalty at board contact, ramping linearly to 0 at the padding.")
-    ap.add_argument("--close_call_padding", type=float, default=0.05,
-                    help="Metres from a board/stand surface where the close-call penalty starts (0: off).")
+    ap.add_argument("--close_call_padding", type=float, default=RewardConfig.close_call_padding_m,
+                    help="Gap (m) between the drone's collision sphere and a board/stand surface "
+                         "where the close-call penalty starts (0: off).")
     ap.add_argument("--slow_penalty", type=float, default=-0.5,
                     help="Per-step penalty when stopped, ramping linearly to 0 at --slow_speed.")
     ap.add_argument("--align_weight", type=float, default=RewardConfig.align_weight,
@@ -649,6 +672,8 @@ def main(argv=None):
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
                     splat_backend=a.splat_backend or "auto",
                     random_start=a.random_start, random_start_prob=a.random_start_prob,
+                    random_start_decay_steps=int(a.steps if a.random_start_decay_steps is None
+                                                 else a.random_start_decay_steps),
                     init_log_std=a.init_log_std,
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw)
@@ -658,8 +683,10 @@ def main(argv=None):
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
     if cfg.random_start:
         print("random starts: %.0f%% of episodes begin partway along the reference path"
-              % (100 * cfg.random_start_prob))
-    train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
+              % (100 * cfg.random_start_prob)
+              + (", falling linearly to 0%% by step %d" % cfg.random_start_decay_steps
+                 if cfg.random_start_decay_steps > 0 else ""))
+    train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, gate_bonus_ramp=not a.flat_gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
                                      miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, step_penalty = a.step_penalty,
                                      close_call_penalty=a.close_call_penalty,
                                      close_call_padding_m=a.close_call_padding,

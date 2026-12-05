@@ -108,8 +108,13 @@ train_racer.py logs per finished episode.
     score       Wrapper.score() points gained this step x score_weight. The
                 stage points are 30 / 25 / 35; take-off's 10 is free and is
                 not counted.
-    gates       gate_bonus for every window passed (the stages are sparse:
-                stage 1 pays only after three windows).
+    gates       gate_bonus x k for the course's k-th window (k = 1, 2, ...: 250,
+                500, 750 ... at gate_bonus 250), so each window is worth more
+                than the last and a crash late forfeits more; flat gate_bonus
+                per window with gate_bonus_ramp=False. k is the window's place
+                in the COURSE, so a random start's first window still pays its
+                own k (the stages are sparse: stage 1 pays only after three
+                windows).
     progress    progress_weight x metres closer to the next TRUE opening
                 (potential-based, so it only guides). On the frame a window
                 is passed it pays the approach to that window and re-bases
@@ -122,10 +127,11 @@ train_racer.py logs per finished episode.
                   * dropping under 0.10 m.
     miss        miss_penalty for crossing a window's plane outside its
                 opening. GateCourse calls this MISSED; scoring goes on.
-    close call  every frame the drone's centre is within close_call_padding_m
-                of a board or stand surface (the TRUE geometry, exact
-                point-to-box distance): close_call_penalty x (1 - d / padding),
-                0 at the padding boundary, the full penalty at d = 0.
+    close call  every frame the drone's collision sphere comes within
+                close_call_padding_m of a board or stand surface (the TRUE
+                geometry, exact sphere-to-box gap d, the one a contact is
+                d < 0): close_call_penalty x (1 - d / padding), 0 at the
+                padding boundary, the full penalty at contact.
     slow        every frame the MEASURED speed |v| is under slow_speed_ms:
                 slow_penalty x (1 - |v| / slow_speed_ms), the full penalty
                 when stopped, 0 at the threshold, so hovering costs.
@@ -238,14 +244,15 @@ def _turn(n, a):
 @dataclass
 class RewardConfig:
     score_weight: float = 1.0       # x Wrapper.score() points gained
-    gate_bonus: float = 100.0       # per window passed
+    gate_bonus: float = 100.0       # per window passed; x k for the course's k-th window (gate_bonus_ramp)
+    gate_bonus_ramp: bool = True    # False: the same gate_bonus for every window
     progress_weight: float = 10.0    # per metre closer to the next true opening
     crash_penalty: float = -50.0    # board contact, geofence, floor: episode over
     miss_penalty: float = -10.0     # crossed a window's plane outside its opening
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing
     step_penalty: float = -1     # per 66.7 ms frame
     close_call_penalty: float = -2.0   # per frame at contact; 0 at close_call_padding_m
-    close_call_padding_m: float = 0.15  # drone centre -> nearest board/stand surface
+    close_call_padding_m: float = 0.06  # collision sphere -> nearest board/stand surface (a centred pass: gates 0.149, window 0.099)
     slow_penalty: float = -0.5      # per frame when stopped; 0 at slow_speed_ms
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
     align_weight: float = 0.5       # per frame x cos(body x, the next leg's estimated normal)
@@ -333,7 +340,7 @@ class RaceVecEnv:
         # close-call penalty (and images="noise"'s contacts): centres (K, 3),
         # rotations (K, 3, 3), half sizes (K, 3)
         self.obstacles: List[Optional[tuple]] = [None] * self.n
-        self.clearance = np.full(self.n, np.inf)    # drone centre -> nearest box surface
+        self.clearance = np.full(self.n, np.inf)    # collision sphere -> nearest box surface (<0: contact)
         # velocity as splat_hitl's runtime measures it: the change in position over
         # the last frame, zero on a run's first frame (not crazyflow's true velocity)
         self.vel = np.zeros((self.n, 3))
@@ -457,7 +464,7 @@ class RaceVecEnv:
             self.best_d[w] = self.dist[w]
             self.best_t[w] = 0.0
             self.obstacles[w] = self._world_boxes(w)
-            self.clearance[w] = self._clearance(w, p[w])
+            self.clearance[w] = self._gaps(p)[w]
             self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
             self.last_cmd[w] = (0.0, 0.0, 0.0, p[w, 2])
         self.plant.reset(mask)
@@ -517,12 +524,19 @@ class RaceVecEnv:
         occlusion test only, never an input."""
         return world_boxes(self.env, w)
 
+    def _gaps(self, p) -> np.ndarray:
+        """(n,) the gap from each drone's collision sphere to the nearest board or stand
+        box of its world (m; negative: they overlap, a contact). Worlds without boxes
+        yet: inf."""
+        R = Rotation.from_quat(np.asarray(self.sim.data.states.quat[:, 0])).as_matrix()
+        centre = p + R @ self.drone_off
+        return np.array([self._clearance(w, centre[w]) - self.drone_r
+                         if self.obstacles[w] is not None else np.inf for w in range(self.n)])
+
     def _touching(self, p) -> np.ndarray:
         """(n,) bool: the drone's collision sphere overlaps a board or stand box of its
         world (images="noise"; MJX's own contacts otherwise)."""
-        R = Rotation.from_quat(np.asarray(self.sim.data.states.quat[:, 0])).as_matrix()
-        centre = p + R @ self.drone_off
-        return np.array([self._clearance(w, centre[w]) < self.drone_r for w in range(self.n)])
+        return self._gaps(p) < 0.0
 
     def _clearance(self, w, p):
         """Distance from point p to the nearest of world w's boxes (negative inside one)."""
@@ -638,7 +652,8 @@ class RaceVecEnv:
         v = self.vel.copy()
 
         # 3. crashes and scoring
-        touched = (self._touching(p) if self.noise is not None
+        gaps = self._gaps(p)                            # sphere -> nearest box (close call)
+        touched = (gaps < 0.0 if self.noise is not None
                    else np.asarray(self.sim.contacts("drone:0")).any(axis=-1))
         outside = np.any(p < ce.BOX_MIN, axis=1) | np.any(p > ce.BOX_MAX, axis=1)
         low = p[:, 2] < floor + 0.10
@@ -655,7 +670,8 @@ class RaceVecEnv:
             target = course.next_gate                   # the opening self.dist measures to
             for ev in course.update(p0[w], p[w]):
                 if ev.kind == PASSED:
-                    T["gate"][w] += rc.gate_bonus
+                    k = ev.index + 1 if rc.gate_bonus_ramp else 1   # the course's k-th window
+                    T["gate"][w] += rc.gate_bonus + (50*k)
                 elif ev.kind == MISSED:
                     T["miss"][w] += rc.miss_penalty
             pts = score(self.specs[w], course.passed)[0]
@@ -676,7 +692,7 @@ class RaceVecEnv:
                     self.best_d[w], self.best_t[w] = d, self.t[w]
             complete[w] = course.complete
             info["gates"][w] = course.passed
-            self.clearance[w] = self._clearance(w, p[w])
+            self.clearance[w] = gaps[w]
             if rc.close_call_padding_m > 0 and self.clearance[w] < rc.close_call_padding_m:
                 closeness = 1.0 - max(self.clearance[w], 0.0) / rc.close_call_padding_m
                 T["close_call"][w] = rc.close_call_penalty * closeness
