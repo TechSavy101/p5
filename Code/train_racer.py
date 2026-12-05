@@ -355,6 +355,7 @@ def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int) -> RewardC
     then held; every other term as in `final`."""
     sched = reward_schedule(cfg)
     if not sched:
+        print(f"Returning final state for config-> {final}")
         return final
     span = cfg.reward_ramp_steps if cfg.reward_ramp_steps > 0 else cfg.total_steps // 2
     f = min(1.0, steps / max(span, 1))
