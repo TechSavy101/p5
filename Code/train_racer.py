@@ -758,6 +758,11 @@ def main(argv=None):
                          "closer to the next opening than its best so far (0: off; eval never stalls).")
     ap.add_argument("--stall_min_m", type=float, default=RewardConfig.stall_min_m,
                     help="Metres closer than its best that count as progress for --stall_s.")
+    ap.add_argument("--stall_as_crash", action="store_true",
+                    help="a stall pays --crash_penalty (following its schedule) instead of --stall_penalty")
+    ap.add_argument("--timeout_as_failure", action="store_true",
+                    help="running out of time ends the episode as a failure paying --crash_penalty, "
+                         "not a bootstrapped time-out")
     ap.add_argument("--stall_penalty", type=float, default=RewardConfig.stall_penalty,
                     help="Paid when a stall ends the episode.")
     a = ap.parse_args(argv)
@@ -809,7 +814,8 @@ def main(argv=None):
                                      accel_penalty=a.accel_penalty,
                                      action_rate_penalty=a.action_rate_penalty,
                                      stall_s=a.stall_s, stall_min_m=a.stall_min_m,
-                                     stall_penalty=a.stall_penalty), run_dir, resume=a.resume)
+                                     stall_penalty=a.stall_penalty, stall_as_crash=a.stall_as_crash,
+                                     timeout_as_failure=a.timeout_as_failure), run_dir, resume=a.resume)
     return 0
 
 

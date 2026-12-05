@@ -151,7 +151,13 @@ train_racer.py logs per finished episode.
                 has gone stall_s without getting stall_min_m closer to the next
                 opening than its best so far; passing a window starts afresh.
                 stall_penalty is paid then (0 by default: losing the gates
-                still to come is the cost).
+                still to come is the cost), or crash_penalty with
+                stall_as_crash, so stopping is no cheaper a failure than
+                hitting a board.
+    timeout     with timeout_as_failure, running out of time (max_time_s) ends
+                the episode as a failure (terminated, not bootstrapped as a
+                time-out) and pays crash_penalty: hovering until the clock runs
+                out is no cheaper than a crash.
     time        finishing pays max(finish_bonus_min, finish_bonus x (1 - t / max_time_s)), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
@@ -193,7 +199,7 @@ N_LEGS = 9                      # course_map: 3 gates, the window, its back, 3 g
 PRIV_DIM = 3 + 5 * N_LEGS + 2   # critic_obs(): true velocity, the true layout, the next leg's true normal
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "close_call", "slow", "smooth",
-                "step", "crash", "finish", "stall")
+                "step", "crash", "finish", "stall", "timeout")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
 # on the way out; behind the unknown window (its run back) and before the finish the
@@ -272,6 +278,8 @@ class RewardConfig:
     stall_s: float = 3.0            # end the episode after this long without getting closer (0: off)
     stall_min_m: float = 0.10       # ... closer, by at least this, than its best to the next opening
     stall_penalty: float = 0.0      # paid when a stall ends the episode
+    stall_as_crash: bool = False    # a stall pays crash_penalty instead (follows its schedule)
+    timeout_as_failure: bool = False   # running out of time: terminated, pays crash_penalty
 
 class RaceVecEnv:
     """n_worlds P5 races in one crazyflow Sim, each on its own random layout."""
@@ -741,9 +749,15 @@ class RaceVecEnv:
         # best so far. It ends the episode as a failure (terminated, not bootstrapped), so
         # hovering or wandering forfeits the gates still to come
         stalled = ~crashed & ~complete & (rc.stall_s > 0) & (self.t - self.best_t >= rc.stall_s)
-        T["stall"] = np.where(stalled, rc.stall_penalty, 0.0)
+        T["stall"] = np.where(stalled, rc.crash_penalty if rc.stall_as_crash else rc.stall_penalty, 0.0)
         terminated = crashed | complete | stalled
-        truncated = ~terminated & (self.t >= self.max_time_s)
+        out_of_time = ~terminated & (self.t >= self.max_time_s)
+        if rc.timeout_as_failure:                       # a failure: terminated, not bootstrapped
+            T["timeout"] = np.where(out_of_time, rc.crash_penalty, 0.0)
+            terminated = terminated | out_of_time
+            truncated = np.zeros(self.n, bool)
+        else:
+            truncated = out_of_time
 
         # 4. perception and the next observation
         self._perceive(~terminated, p, v, yaw)
@@ -755,7 +769,7 @@ class RaceVecEnv:
         obs = self._obs(p, v, yaw)
 
         info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
-                    touched=touched, outside=outside, low=low, stalled=stalled, clearance=self.clearance.copy(),
+                    touched=touched, outside=outside, low=low, stalled=stalled, timed_out=out_of_time, clearance=self.clearance.copy(),
                     detected=self.seen.copy())
         # each term's sum over the episode so far (read it for the worlds that ended: they
         # are reset below); summed over REWARD_TERMS it is the episode's return
