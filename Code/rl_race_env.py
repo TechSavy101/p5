@@ -132,6 +132,12 @@ train_racer.py logs per finished episode.
                 geometry, exact sphere-to-box gap d, the one a contact is
                 d < 0): close_call_penalty x (1 - d / padding), 0 at the
                 padding boundary, the full penalty at contact.
+    smooth      every frame, against jerky flight (both weights <= 0, 0: off):
+                  accel_penalty x |dv / dt|^2, dv the change in MEASURED velocity
+                  over the frame (m/s^2, so ~13 at the 20 deg tilt limit), plus
+                  action_rate_penalty x |a_t - a_t-1|^2, the change in the
+                  network's clipped output (each axis in [-1, 1], so 0..16).
+                  Not charged on an episode's first frame (nothing before it).
     slow        every frame the MEASURED speed |v| is under slow_speed_ms:
                 slow_penalty x (1 - |v| / slow_speed_ms), the full penalty
                 when stopped, 0 at the threshold, so hovering costs.
@@ -186,8 +192,8 @@ NOISE_ASPECT = 213.0 / 320.0    # ... in the contract's image (p5_contract.json)
 N_LEGS = 9                      # course_map: 3 gates, the window, its back, 3 gates back, finish
 PRIV_DIM = 3 + 5 * N_LEGS + 2   # critic_obs(): true velocity, the true layout, the next leg's true normal
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
-REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "close_call", "slow", "step",
-                "crash", "finish", "stall")
+REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "close_call", "slow", "smooth",
+                "step", "crash", "finish", "stall")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
 # on the way out; behind the unknown window (its run back) and before the finish the
@@ -258,6 +264,8 @@ class RewardConfig:
     close_call_penalty: float = -2.0   # per frame at contact; 0 at close_call_padding_m
     close_call_padding_m: float = 0.06  # collision sphere -> nearest board/stand surface (a centred pass: gates 0.149, window 0.099)
     slow_penalty: float = -0.5      # per frame when stopped; 0 at slow_speed_ms
+    accel_penalty: float = 0.0      # per frame x |change in measured velocity / dt|^2 ((m/s^2)^2)
+    action_rate_penalty: float = 0.0   # per frame x |a_t - a_t-1|^2 (the clipped network output)
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
     align_weight: float = 0.5       # per frame x cos(body x, the next leg's estimated normal)
     stall_s: float = 3.0            # end the episode after this long without getting closer (0: off)
@@ -656,6 +664,8 @@ class RaceVecEnv:
 
         # 1. the command Wrapper.py would send for this action, from each drone's own pose
         cmds = [self.commanders[w].command(a[w], yaw0[w]) for w in range(self.n)]
+        a_prev = self.history.past[:, 0].copy()          # the last action sent (zeros: none yet)
+        first = self.t == 0.0                            # an episode's first frame: no smooth charge
         self.last_cmd = hover_array(cmds)
         self.history.push(a)                            # in the next observation
         floor = self.env.floor_z
@@ -715,6 +725,10 @@ class RaceVecEnv:
             if rc.close_call_padding_m > 0 and self.clearance[w] < rc.close_call_padding_m:
                 closeness = 1.0 - max(self.clearance[w], 0.0) / rc.close_call_padding_m
                 T["close_call"][w] = rc.close_call_penalty * closeness
+        if rc.accel_penalty or rc.action_rate_penalty:  # jerky flight costs
+            acc2 = np.sum(((v - v0) / self.dt) ** 2, axis=1)
+            da2 = np.sum((a - a_prev) ** 2, axis=1)
+            T["smooth"] = np.where(first, 0.0, rc.accel_penalty * acc2 + rc.action_rate_penalty * da2)
         if rc.slow_speed_ms > 0:                        # hovering costs: penalise low speed
             speed = np.linalg.norm(v, axis=1)
             T["slow"] = rc.slow_penalty * np.clip(1.0 - speed / rc.slow_speed_ms, 0.0, 1.0)
