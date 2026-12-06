@@ -83,7 +83,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from crazyflow_env import PerturbConfig                     # noqa: E402
-from rl_race_env import (ACT_DIM, OBS_DIM, PRIV_DIM, REWARD_TERMS, LayoutNoise,   # noqa: E402
+from rl_race_env import (ACT_DIM, N_LEGS, OBS_DIM, PRIV_DIM, REWARD_TERMS, LayoutNoise,   # noqa: E402
                          RaceVecEnv, RewardConfig)
 
 
@@ -395,11 +395,18 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     # a scheduled reward makes returns from different updates incomparable: judge by points
     best_by = cfg.best_by if cfg.best_by != "auto" else ("points" if sched else "return")
     recent = []                                     # finished episodes: (return, points, time, complete,
-                                                    # crash, gates, reward terms (len(REWARD_TERMS),))
+                                                    # crash, gates, reward terms (len(REWARD_TERMS),), stall,
+                                                    # gate it ended at (on the whole course))
+    # where episodes end: of the last 200, the share whose last gate passed (on the whole
+    # course, random starts included) is g; a complete run counts every gate (N_LEGS)
+    end_gates = list(range(N_LEGS + 1))
     log_path = os.path.join(run_dir, "progress.csv")
     header = (["update", "steps", "fps", "episodes", "return", "points", "complete_pct",
                "crash_pct", "stall_pct", "finish_time_s", "gates_mean", "gates_max", "pg", "vf", "kl", "clipfrac", "std"]
-              + ["r_%s" % k for k in REWARD_TERMS])
+              + ["r_%s" % k for k in REWARD_TERMS]
+              + ["end_g%d" % g for g in end_gates]                  # % of episodes ending at gate g
+              + ["crash_g%d" % g for g in end_gates[:-1]]           # ... by a crash there
+              + ["stall_g%d" % g for g in end_gates[:-1]])          # ... by a stall there
     new_log = not os.path.exists(log_path) or not resume
     if not new_log:
         with open(log_path, newline="") as fh0:
@@ -446,7 +453,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                     recent.append((ep_ret[w], info["points"][w] - info["start_points"][w], info["time_s"][w],
                                    bool(info["complete"][w]), bool(info["crashed"][w]),
                                    int(info["gates"][w] - info["start_gate"][w]),
-                                   info["reward_terms"][w].copy(), bool(info["stalled"][w])))
+                                   info["reward_terms"][w].copy(), bool(info["stalled"][w]),
+                                   int(info["gates"][w])))
                     ep_ret[w] = 0.0
                     n_ep += 1
                 obs, priv = obs2, info["critic_obs"]
@@ -468,11 +476,16 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             # each reward term's mean per finished episode: they add up to `return`
             terms = (np.mean([e[6] for e in recent], axis=0) if recent
                      else np.zeros(len(REWARD_TERMS)))
+            end_g = np.array([e[8] for e in recent]) if recent else np.zeros(0, int)
+            n_rec = max(len(recent), 1)
+            ends = [round(100.0 * float(np.sum(end_g == g)) / n_rec, 1) for g in end_gates]
+            ends += [round(100.0 * float(np.sum((end_g == g) & crash.astype(bool))) / n_rec, 1) for g in end_gates[:-1]]
+            ends += [round(100.0 * float(np.sum((end_g == g) & stall.astype(bool))) / n_rec, 1) for g in end_gates[:-1]]
             std = float(np.exp(np.asarray(agent.params["params"]["log_std"])).mean())
             row = [update, done_steps, round(fps, 1), n_ep, round(R.mean(), 2), round(P.mean(), 2),
                    round(100 * comp.mean(), 1), round(100 * crash.mean(), 1),
                    round(100 * stall.mean(), 1), round(ft.mean(), 2) if len(ft) else "", round(gates.mean(), 2), int(gates.max()), round(stats["pg"], 4), round(stats["vf"], 3),
-                   round(stats["kl"], 4), round(stats["clipfrac"], 3), round(std, 3)] +                 [round(float(x), 2) for x in terms]
+                   round(stats["kl"], 4), round(stats["clipfrac"], 3), round(std, 3)] +                 [round(float(x), 2) for x in terms] + ends
             writer.writerow(row)
             fh.flush()
             print("upd %4d  steps %8d  %5.0f fps | return %7.1f  points %5.1f  complete %5.1f%%  "
