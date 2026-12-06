@@ -160,6 +160,12 @@ train_racer.py logs per finished episode.
                 this frame's perception: locate()'s, or images="noise"'s)),
                 horizontal: +align_weight facing along it, -align_weight
                 facing back. 0 once the race is done.
+    info        every frame, info_weight x how much this frame's perception brought the
+                ESTIMATE of the leg the racer flies to closer to the TRUE opening:
+                error = |centre error| + info_yaw_m_per_rad x facing error (rad).
+                Over a leg it adds up to (error before the first look - error at the
+                commit), so it pays for looks that improve the estimate (nearer,
+                squarer, more: LayoutNoise) and cannot be farmed by looking again.
     stall       the episode ends (as a failure, not a time-out) when the drone
                 has gone stall_s without getting stall_min_m closer to the next
                 opening than its best so far; passing a window starts afresh.
@@ -220,7 +226,7 @@ REF_DIM = 1 + 3 + 3 * len(REF_AHEAD_M) + 2
 # critic_obs(): true velocity, the true layout, the next leg's true normal, the reference path
 PRIV_DIM = 3 + 5 * N_LEGS + 2 + REF_DIM
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
-REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "close_call", "slow", "smooth",
+REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "info", "close_call", "slow", "smooth",
                 "step", "crash", "finish", "stall", "timeout")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
@@ -241,13 +247,23 @@ SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop 
 
 @dataclass
 class LayoutNoise:
-    """images="noise": how far the racer's estimates are from the true layout."""
-    # defaults: a median estimate error of ~10 cm, as MJX perception gives on the same flights
-    pos_m: float = 0.08             # per-episode offset of each board's centre, sd per horizontal axis
-    z_m: float = 0.04               # ... vertical sd
-    yaw_deg: float = 4.0            # ... of its facing, sd
-    jitter_m: float = 0.02          # per-update noise on the centre, sd per axis
-    jitter_yaw_deg: float = 1.5     # ... on the facing, sd
+    """images="noise": how far the racer's estimates are from the true layout.
+
+    Each detection measures the opening as the truth plus this episode's offset for
+    its board (a bias no number of looks removes; the run back shares it) plus noise
+    that grows with range and with how obliquely the board is seen:
+        sd = (jitter + jitter_per_m x range) / max(cos(view angle to the board's normal), 0.3)
+    With fuse, detections are averaged by inverse variance into the estimate (the
+    first replaces the map's prior), so closer, squarer and more looks give a better
+    estimate, as FinalRacer.locate()'s blending does; without, each replaces it."""
+    pos_m: float = 0.02             # per-episode offset of each board's centre, sd per horizontal axis
+    z_m: float = 0.01               # ... vertical sd
+    yaw_deg: float = 1.0            # ... of its facing, sd
+    jitter_m: float = 0.02          # per-detection noise on the centre, sd per axis, at 0 m
+    jitter_per_m: float = 0.02      # ... plus this per metre of range (1 m: 4 cm, 3 m: 8 cm)
+    jitter_yaw_deg: float = 1.0     # ... on the facing, sd, at 0 m
+    jitter_yaw_per_m_deg: float = 1.5   # ... plus this per metre (1 m: 2.5 deg, 3 m: 5.5 deg)
+    fuse: bool = True               # average detections (inverse variance); False: each replaces
 
 
 def world_boxes(env, w):
@@ -369,6 +385,8 @@ class RewardConfig:
     stall_penalty: float = 0.0      # paid when a stall ends the episode
     stall_as_crash: bool = False    # a stall pays crash_penalty instead (follows its schedule)
     timeout_as_failure: bool = False   # running out of time: terminated, pays crash_penalty
+    info_weight: float = 0.0        # per metre the estimate of the leg flown to gets closer to the truth
+    info_yaw_m_per_rad: float = 0.5  # ... its facing error counted as this many metres per radian
     finish_at_last_board: bool = True  # the course is complete past its last board (gate_1_back),
                                        # not the finish line: the finish gate is left out of the
                                        # course and its stage's points are paid at the last board
@@ -731,6 +749,19 @@ class RaceVecEnv:
         self.render_s += time.perf_counter() - t0
         return rgb, dep
 
+    def _estimate_error(self, w, k) -> float:
+        """World w's racer: how far its estimate of leg k is from the TRUE opening (m):
+        the centre's error plus the facing's (info_yaw_m_per_rad per radian). 0 past
+        the last leg and for the finish (its estimate is the map, never looked for)."""
+        r = self.racers[w]
+        if k >= len(self.true_legs[w]) or self.true_legs[w][k].kind == "finish":
+            return 0.0
+        e = race_obs.peek_estimate(r, k)                # never creates one
+        tl = self.true_legs[w][k]
+        da = math.atan2(e.n[1], e.n[0]) - math.atan2(tl.normal[1], tl.normal[0])
+        da = abs(math.atan2(math.sin(da), math.cos(da)))
+        return float(np.linalg.norm(e.c - tl.centre)) + self.rcfg.info_yaw_m_per_rad * da
+
     def _perceive(self, mask, p, v, yaw):
         """FinalRacer.act()'s leg bookkeeping, then its perception, for the worlds in mask:
         updates the racers' estimates and self.seen."""
@@ -766,9 +797,9 @@ class RaceVecEnv:
             self.seen[w] = seen is not None
 
     def _noisy_estimate(self, w, r, p, yaw):
-        """images="noise": if the racer would look and the opening is in view, set its
-        estimate to the true opening plus this episode's board offset plus jitter and
-        count a hit. Returns the new centre, or None (not seen), as locate() does."""
+        """images="noise": if the racer would look and the opening is in view, fold a
+        noisy measurement of the true opening into its estimate (LayoutNoise) and count
+        a hit. Returns the new centre, or None (not seen), as locate() does."""
         e = r.estimate(r.leg)
         if e.frozen or -e.along(p) <= racer_mod.NO_DETECT_RANGE:
             return None                                     # _find_opening() would not look
@@ -785,11 +816,42 @@ class RaceVecEnv:
         if abs((-s * d[0] + c * d[1]) / rng_) > self.tan_x or abs(d[2] / rng_) > self.tan_y:
             return None                                     # out of the field of view
         nz = self.noise
+        dist = float(np.linalg.norm(d))
+        dh = np.array([d[0], d[1], 0.0])
+        cos_v = max(abs(float(dh @ n_t)) / max(np.linalg.norm(dh), 1e-9), 0.3)   # 1: square on
+        sd = (nz.jitter_m + nz.jitter_per_m * dist) / cos_v
+        sd_yaw = math.radians(nz.jitter_yaw_deg + nz.jitter_yaw_per_m_deg * dist) / cos_v
         dc, dyaw = self.board_off[w][tl.name.replace("_back", "")]
-        e.c = tl.centre + dc + self.noise_rng.normal(0.0, nz.jitter_m, 3)
-        e.n = _turn(n_t, dyaw + math.radians(self.noise_rng.normal(0.0, nz.jitter_yaw_deg)))
+        m_c = tl.centre + dc + self.noise_rng.normal(0.0, sd, 3)
+        m_n = _turn(n_t, dyaw + self.noise_rng.normal(0.0, sd_yaw))
+        w_c, w_y = 1.0 / sd ** 2, 1.0 / sd_yaw ** 2
+        prec = self._precision(r, e) if nz.fuse else None
+        if prec is None:                                    # the map's prior (or no fusing): replace
+            e.c, e.n = m_c, m_n
+            e.prec, e.prec_yaw = w_c, w_y
+        else:
+            P, Py = prec
+            e.c = (P * e.c + w_c * m_c) / (P + w_c)
+            h = math.atan2(e.n[1], e.n[0])
+            dh_ = math.atan2(m_n[1], m_n[0]) - h
+            h += (w_y / (Py + w_y)) * math.atan2(math.sin(dh_), math.cos(dh_))
+            e.n = np.array([math.cos(h), math.sin(h), 0.0])
+            e.prec, e.prec_yaw = P + w_c, Py + w_y
         e.hits += 1
         return e.c.copy()
+
+    @staticmethod
+    def _precision(r, e):
+        """(centre, yaw) inverse variances behind estimate e, or None when it is only the
+        map's prior. A run-back estimate starts from the outbound one (estimate()
+        anchors it there), so it inherits that one's precision."""
+        if hasattr(e, "prec"):
+            return e.prec, e.prec_yaw
+        if e.hits <= 0 or e.anchor is None:
+            return None
+        front = next((f for f in r.est.values() if f is not e and hasattr(f, "prec")
+                      and np.allclose(f.c, e.anchor)), None)
+        return None if front is None else (front.prec, front.prec_yaw)
 
     # ------------------------------------------------------------------ observation
     def _obs(self, p, v, yaw) -> np.ndarray:
@@ -899,8 +961,16 @@ class RaceVecEnv:
         else:
             truncated = out_of_time
 
-        # 4. perception and the next observation
-        self._perceive(~terminated, p, v, yaw)
+        # 4. perception and the next observation; info: what it did to the estimate of
+        # the leg each racer was flying to (the same leg before and after)
+        live = ~terminated
+        k_info = [self.racers[w].leg for w in range(self.n)]
+        err0 = (np.array([self._estimate_error(w, k_info[w]) if live[w] else 0.0 for w in range(self.n)])
+                if rc.info_weight else None)
+        self._perceive(live, p, v, yaw)
+        if rc.info_weight:
+            err1 = np.array([self._estimate_error(w, k_info[w]) if live[w] else 0.0 for w in range(self.n)])
+            T["info"] = rc.info_weight * (err0 - err1)
         # facing along the next window's ESTIMATED normal (after this frame's perception)
         T["align"] = np.where(terminated, 0.0, rc.align_weight * self._alignment(yaw))
         terms = np.stack([T[k] for k in REWARD_TERMS], axis=1)

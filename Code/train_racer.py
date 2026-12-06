@@ -14,8 +14,9 @@ IMAGES: what FinalRacer's perception is handed (RaceVecEnv's `images`).
   default   depth from MJX ray casting against the MuJoCo boards, --depth-width
             wide, no RGB: fast, any machine.
   --noise   no images and no finder: the racer's estimates are the world's TRUE layout
-            plus noise, a large offset per board per episode (--noise-pos, --noise-z,
-            --noise-yaw) and jitter per update (--noise-jitter, --noise-jitter-yaw),
+            plus noise: a small offset per board per episode (--noise-pos, --noise-z,
+            --noise-yaw) and per-detection noise growing with range and view angle
+            (--noise-jitter[-per-m], --noise-jitter-yaw[-per-m]), averaged over detections,
             once the opening is in the camera's field of view (RaceVecEnv images="noise").
             ~40x an mjx step's speed, so train on it; --eval then flies on mjx unless
             told otherwise.
@@ -123,6 +124,9 @@ class PPOConfig:
     noise_yaw_deg: float = LayoutNoise.yaw_deg
     noise_jitter_m: float = LayoutNoise.jitter_m
     noise_jitter_yaw_deg: float = LayoutNoise.jitter_yaw_deg
+    noise_jitter_per_m: float = LayoutNoise.jitter_per_m
+    noise_jitter_yaw_per_m_deg: float = LayoutNoise.jitter_yaw_per_m_deg
+    noise_fuse: bool = LayoutNoise.fuse
     splat_backend: str = "auto"
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
@@ -320,7 +324,10 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
                       random_start_focus=cfg.random_start_focus,
                       noise=LayoutNoise(pos_m=cfg.noise_pos_m, z_m=cfg.noise_z_m, yaw_deg=cfg.noise_yaw_deg,
                                         jitter_m=cfg.noise_jitter_m,
-                                        jitter_yaw_deg=cfg.noise_jitter_yaw_deg))
+                                        jitter_yaw_deg=cfg.noise_jitter_yaw_deg,
+                                        jitter_per_m=cfg.noise_jitter_per_m,
+                                        jitter_yaw_per_m_deg=cfg.noise_jitter_yaw_per_m_deg,
+                                        fuse=cfg.noise_fuse))
 
 
 def scheduled_log_std(cfg: PPOConfig, steps: int) -> float:
@@ -730,9 +737,15 @@ def main(argv=None):
     ap.add_argument("--noise-yaw", type=float, default=LayoutNoise.yaw_deg,
                     help="--noise: ... of each board's facing, sd (deg)")
     ap.add_argument("--noise-jitter", type=float, default=LayoutNoise.jitter_m,
-                    help="--noise: per-update noise on the centre, sd per axis (m)")
+                    help="--noise: per-detection noise on the centre, sd per axis at 0 m (m)")
+    ap.add_argument("--noise-jitter-per-m", type=float, default=LayoutNoise.jitter_per_m,
+                    help="--noise: ... plus this per metre of range (m/m); all noise / cos(view angle)")
     ap.add_argument("--noise-jitter-yaw", type=float, default=LayoutNoise.jitter_yaw_deg,
-                    help="--noise: per-update noise on the facing, sd (deg)")
+                    help="--noise: per-detection noise on the facing, sd at 0 m (deg)")
+    ap.add_argument("--noise-jitter-yaw-per-m", type=float, default=LayoutNoise.jitter_yaw_per_m_deg,
+                    help="--noise: ... plus this per metre of range (deg/m)")
+    ap.add_argument("--noise-no-fuse", action="store_true",
+                    help="--noise: each detection replaces the estimate (default: inverse-variance average)")
     ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
@@ -777,6 +790,11 @@ def main(argv=None):
     ap.add_argument("--timeout_as_failure", action="store_true",
                     help="running out of time ends the episode as a failure paying --crash_penalty, "
                          "not a bootstrapped time-out")
+    ap.add_argument("--info_weight", type=float, default=RewardConfig.info_weight,
+                    help="Per metre a frame's perception brings the estimate of the leg flown to "
+                         "closer to the truth (centre error + --info_yaw_m_per_rad x facing error); 0: off.")
+    ap.add_argument("--info_yaw_m_per_rad", type=float, default=RewardConfig.info_yaw_m_per_rad,
+                    help="Facing error counted as this many metres per radian in --info_weight's error.")
     ap.add_argument("--require_finish_line", action="store_true",
                     help="the course is complete only across the finish line (the 9th gate), "
                          "not past the last board (gate_1_back), the default")
@@ -805,7 +823,9 @@ def main(argv=None):
                     align_weight_start=a.align_weight_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
-                    noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw)
+                    noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
+                    noise_jitter_per_m=a.noise_jitter_per_m, noise_jitter_yaw_per_m_deg=a.noise_jitter_yaw_per_m,
+                    noise_fuse=not a.noise_no_fuse)
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
@@ -833,7 +853,8 @@ def main(argv=None):
                                      stall_s=a.stall_s, stall_min_m=a.stall_min_m,
                                      stall_penalty=a.stall_penalty, stall_as_crash=a.stall_as_crash,
                                      timeout_as_failure=a.timeout_as_failure,
-                                     finish_at_last_board=not a.require_finish_line), run_dir, resume=a.resume)
+                                     finish_at_last_board=not a.require_finish_line,
+                                     info_weight=a.info_weight, info_yaw_m_per_rad=a.info_yaw_m_per_rad), run_dir, resume=a.resume)
     return 0
 
 
