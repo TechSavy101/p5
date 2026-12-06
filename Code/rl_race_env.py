@@ -96,6 +96,19 @@ still acts on what it may know on race day.
     the TRUE direction of flight through the leg the racer is flying    2
               to now (racer.leg: the one the align reward scores),
               body frame (x, y); zeros once the race is done
+    FinalRacer's reference trajectory (crazyflow_env.reference_paths: the
+    spline through each TRUE opening's pre-point, centre and exit, outbound
+    then the run back), at the drone's place on it (see below):
+              share of the whole path still to fly                      1
+              drone - its point on the path, body frame / 0.5 (+-2)     3
+              path points REF_AHEAD_M further on - drone, body / 2      9
+              path direction there, body frame (x, y)                   2
+  The drone's place on the path is matched within the stretch of the leg it is
+  flying to (from the previous opening to the next one, by the course's next
+  gate), then tracked: each frame it may move only REF_BACK_M back or REF_FWD_M
+  on. The outbound and return paths run through the same boards, and behind the
+  unknown window the stretch doubles back on itself; a plain nearest point would
+  jump between them. Progress is still paid on the straight-line distance.
 The ESTIMATED normal of that leg (locate()'s, or images="noise"'s) is already in
 the actor's observation (next leg: estimated normal, body x, y), which the
 critic sees too: its x is the cosine the align reward pays.
@@ -196,7 +209,16 @@ CONTROL_HZ = 15
 NOISE_RANGE_M = 4.0             # images="noise": seen no farther than the depth image reaches
 NOISE_ASPECT = 213.0 / 320.0    # ... in the contract's image (p5_contract.json), FOV policy.FOV_X_DEG
 N_LEGS = 9                      # course_map: 3 gates, the window, its back, 3 gates back, finish
-PRIV_DIM = 3 + 5 * N_LEGS + 2   # critic_obs(): true velocity, the true layout, the next leg's true normal
+REF_AHEAD_M = (0.5, 1.0, 2.0)   # critic: reference path points this far on (arc length)
+REF_BACK_M = 0.3                # the drone's place on the path moves at most this far back per frame
+REF_FWD_M = 0.25                # ... and this far on (1.5 m/s is 0.1 m a frame; behind the
+                                # unknown window its stretch doubles back within ~0.6 m)
+REF_ARC_COST = 0.1              # tie-break: per metre the match moves along the path in a frame
+REF_MOVING_MS = 0.2             # moving faster than this (horizontal), the match must not
+REF_WRONG_WAY_COST = 0.3        # ... point against the motion (cost added where it does)
+REF_DIM = 1 + 3 + 3 * len(REF_AHEAD_M) + 2
+# critic_obs(): true velocity, the true layout, the next leg's true normal, the reference path
+PRIV_DIM = 3 + 5 * N_LEGS + 2 + REF_DIM
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "close_call", "slow", "smooth",
                 "step", "crash", "finish", "stall", "timeout")
@@ -248,6 +270,73 @@ def box_clearance(p, cs, Rs, hss) -> float:
     outside = np.linalg.norm(np.maximum(q, 0.0), axis=1)
     inside = np.minimum(q.max(axis=1), 0.0)
     return float(np.min(outside + inside))
+
+
+class RefTrack:
+    """World w's reference trajectory (crazyflow_env.reference_paths), outbound and
+    return joined into one arc length: what FinalRacer would fly on the TRUE layout.
+    Critic only."""
+
+    def __init__(self, env, w):
+        out, ret = env.reference_paths(w)
+        legs = env.world_race(w).legs
+        self.out, self.ret = out, ret
+        n_out = sum(1 for l in legs if not l.back and l.kind != "finish")
+        self.pts = np.concatenate([out.pts, ret.pts])
+        self.cum = np.concatenate([out.cum, ret.cum + out.length])
+        self.total = float(out.length + ret.length)
+        # arc length where the path meets each opening (on its own path)
+        self.s_leg = []
+        for i, leg in enumerate(legs):
+            path, s0 = (out, 0.0) if i < n_out else (ret, out.length)
+            j = int(np.argmin(np.linalg.norm(path.pts - leg.centre, axis=1)))
+            self.s_leg.append(s0 + float(path.cum[j]))
+        self.s_leg = np.array(self.s_leg)
+        # horizontal unit tangent, each path on its own (no corner at the turnaround)
+        tans = []
+        for path in (out, ret):
+            t = np.gradient(path.pts, axis=0) if len(path.pts) > 1 else np.zeros_like(path.pts)
+            t[:, 2] = 0.0
+            tans.append(t / np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9))
+        self.tan = np.concatenate(tans)
+
+    def stretch(self, k):
+        """Arc-length range of the leg flown to next (k: the course's next gate):
+        from the previous opening to this one; past the last, the path's end."""
+        lo = float(self.s_leg[k - 1]) if 0 < k <= len(self.s_leg) else (0.0 if k <= 0 else self.total)
+        hi = float(self.s_leg[k]) if k < len(self.s_leg) else self.total
+        return lo, hi
+
+    def locate(self, p, k, s_prev=None, v=None):
+        """Sample index of the drone's place on the path while flying to leg k: the
+        nearest sample in leg k's stretch, within REF_BACK_M back and REF_FWD_M on
+        from s_prev (None: anywhere in the stretch). Behind the unknown window the
+        path runs out to the turn point and back over the same points, so ties are
+        broken by arc continuity (REF_ARC_COST per metre from s_prev) and, when the
+        drone is moving (v, m/s), against samples whose direction opposes it."""
+        lo, hi = self.stretch(k)
+        if s_prev is None:
+            a, b = lo, hi
+        else:
+            base = min(max(s_prev, lo), hi)
+            a, b = max(lo, base - REF_BACK_M), min(hi, base + REF_FWD_M)
+        i0 = int(np.searchsorted(self.cum, a - 1e-9, side="left"))
+        i1 = int(np.searchsorted(self.cum, b + 1e-9, side="right"))
+        idx = np.arange(i0, i1)                          # the samples with a <= cum <= b
+        if len(idx) == 0:
+            return int(np.clip(np.searchsorted(self.cum, a), 0, len(self.cum) - 1))
+        cost = np.linalg.norm(self.pts[idx] - p, axis=1)
+        if s_prev is not None:
+            cost = cost + REF_ARC_COST * np.abs(self.cum[idx] - base)
+        if v is not None:
+            vh = np.array([v[0], v[1], 0.0])
+            sp = float(np.linalg.norm(vh))
+            if sp > REF_MOVING_MS:
+                cost = cost + REF_WRONG_WAY_COST * (self.tan[idx] @ (vh / sp) < 0.0)
+        return int(idx[np.argmin(cost)])
+
+    def index_at(self, s):
+        return int(np.clip(np.searchsorted(self.cum, s), 0, len(self.cum) - 1))
 
 
 def _turn(n, a):
@@ -364,6 +453,8 @@ class RaceVecEnv:
         self.best_d = np.zeros(self.n)              # closest to it so far (stall check)
         self.best_t = np.zeros(self.n)              # when best_d last improved by stall_min_m
         self.seen = np.zeros(self.n, bool)
+        self.ref: List[Optional[RefTrack]] = [None] * self.n   # reference trajectory (critic)
+        self.ref_j = np.zeros(self.n, int)          # the drone's sample on it
         # every world's solid boxes (plates + stands) in world coordinates, for the
         # close-call penalty (and images="noise"'s contacts): centres (K, 3),
         # rotations (K, 3, 3), half sizes (K, 3)
@@ -414,8 +505,36 @@ class RaceVecEnv:
                 nxt[w] = nor_b[w, k]
         out = np.concatenate([body(vel) / 1.5,
                               np.concatenate([np.clip(rel_b / 2.0, -2, 2), nor_b], -1).reshape(self.n, -1),
-                              nxt], 1)
+                              nxt, self._ref_features(p, yaw)], 1)
         return out.astype(np.float32)
+
+    def _ref_features(self, p, yaw) -> np.ndarray:
+        """(n, REF_DIM): the reference trajectory at each drone's place on it (critic)."""
+        out = np.zeros((self.n, REF_DIM))
+        na = len(REF_AHEAD_M)
+        ahead = np.asarray(REF_AHEAD_M)
+        for w in range(self.n):
+            R = self.ref[w]
+            if R is None:
+                continue
+            j = self.ref_j[w]
+            s = R.cum[j]
+            ia = np.minimum(np.searchsorted(R.cum, s + ahead), len(R.cum) - 1)
+            # rows: drone - its point, the points ahead - drone, the tangent; then world -> body
+            d = np.empty((na + 2, 3))
+            d[0] = p[w] - R.pts[j]
+            d[1:na + 1] = R.pts[ia] - p[w]
+            d[na + 1] = R.tan[j]
+            c, sn = math.cos(yaw[w]), math.sin(yaw[w])
+            bx = c * d[:, 0] + sn * d[:, 1]
+            by = -sn * d[:, 0] + c * d[:, 1]
+            o = out[w]
+            o[0] = (R.total - s) / max(R.total, 1e-9)
+            o[1:4] = (bx[0] / 0.5, by[0] / 0.5, d[0, 2] / 0.5)
+            o[4:4 + 3 * na] = np.stack([bx[1:na + 1], by[1:na + 1], d[1:na + 1, 2]], 1).ravel() / 2.0
+            o[4 + 3 * na:6 + 3 * na] = (bx[-1], by[-1])
+        np.clip(out[:, 1:4 + 3 * na], -2.0, 2.0, out=out[:, 1:4 + 3 * na])
+        return out
 
     def _alignment(self, yaw) -> np.ndarray:
         """(n,) cos of the angle between each drone's body x axis and the ESTIMATED normal
@@ -452,6 +571,8 @@ class RaceVecEnv:
             for w in np.flatnonzero(mask):
                 self.splat.set_layout(w, self.env.layouts[w])
         self.start_gate[mask] = 0
+        for w in np.flatnonzero(mask):
+            self.ref[w] = RefTrack(self.env, w)          # the new layout's reference trajectory
         starts = {}
         if self.random_start:
             for w in np.flatnonzero(mask):
@@ -493,6 +614,9 @@ class RaceVecEnv:
             self.pts[w] = score(spec, k)[0]
             self.start_pts[w] = self.pts[w] - score(spec, 0)[0]
             self.dist[w] = self.courses[w].distance_to_next(p[w])
+            # a random start knows its arc length; the layout's start is the path's beginning
+            self.ref_j[w] = (self.ref[w].index_at(starts[w][3]) if w in starts
+                             else self.ref[w].locate(p[w], k))
             self.best_d[w] = self.dist[w]
             self.best_t[w] = 0.0
             self.obstacles[w] = self._world_boxes(w)
@@ -512,7 +636,7 @@ class RaceVecEnv:
 
     # ------------------------------------------------------------------ random starts
     def _random_start(self, w):
-        """A start partway along world w's reference path: (position, yaw, next leg), or
+        """A start partway along world w's reference path: (position, yaw, next leg, arc length), or
         None if no sample passes the checks (the layout's start is used then).
 
         A point is drawn uniformly by arc length over the outbound and return paths
@@ -525,16 +649,12 @@ class RaceVecEnv:
         stand. The yaw faces LOOK_BEYOND_M past the next window, as flyby() looks,
         +- START_YAW_JITTER_DEG. Ground truth (the true layout) is used only to
         place the drone, never as a policy input."""
-        out, ret = self.env.reference_paths(w)
+        R = self.ref[w]
+        out, ret = R.out, R.ret
         legs = self.env.layouts[w].race.legs
-        n_out = sum(1 for l in legs if not l.back and l.kind != "finish")
         # arc length (outbound, then return + out.length) where the path meets each opening
-        s_leg = []
-        for i, leg in enumerate(legs):
-            path, s0 = (out, 0.0) if i < n_out else (ret, out.length)
-            j = int(np.argmin(np.linalg.norm(path.pts - leg.centre, axis=1)))
-            s_leg.append(s0 + float(path.cum[j]))
-        total = out.length + ret.length
+        s_leg = list(R.s_leg)
+        total = R.total
         lo, hi = 0.0, total
         focus = [i for i, l in enumerate(legs) if l.name in FOCUS_LEG_NAMES]
         if focus and self.start_rng.random() < self.random_start_focus:
@@ -565,7 +685,7 @@ class RaceVecEnv:
                 look = legs[k].normal
             yaw = math.atan2(look[1], look[0]) + math.radians(
                 self.start_rng.uniform(-START_YAW_JITTER_DEG, START_YAW_JITTER_DEG))
-            return p.copy(), yaw, k
+            return p.copy(), yaw, k, s
         return None
 
     # ------------------------------------------------------------------ obstacles (reward only)
@@ -744,6 +864,11 @@ class RaceVecEnv:
                 if d < self.best_d[w] - rc.stall_min_m:
                     self.best_d[w], self.best_t[w] = d, self.t[w]
             complete[w] = course.complete
+            R = self.ref[w]
+            if course.complete:
+                self.ref_j[w] = len(R.cum) - 1
+            else:
+                self.ref_j[w] = R.locate(p[w], course.next_index, float(R.cum[self.ref_j[w]]), v[w])
             info["gates"][w] = self._passed(w)
             self.clearance[w] = gaps[w]
             if rc.close_call_padding_m > 0 and self.clearance[w] < rc.close_call_padding_m:
