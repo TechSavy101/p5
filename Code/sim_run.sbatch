@@ -28,8 +28,8 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # Stopping is a failure as costly as a crash: a stall (3 s without getting 0.3 m
 # closer to the next opening) or running out of time pays the crash penalty.
 # Arguments given to sbatch ("$@") come last and override any of these.
-REWARD="--score_weight 5 --noise --gate_bonus 30 --progress_weight 150 --crash_penalty -500 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_min_m 0.3 --stall_as_crash --timeout_as_failure"
-STARTS="--random_start --random_start_prob 0.5 --random_start_min_prob 0.25 --random_start_focus 0.5"
+REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_as_crash"
+STARTS=""
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
 NOISE=""
@@ -37,7 +37,7 @@ NOISE=""
 # its _start value to the value in REWARD: jerk penalties 0 -> full (learn to pass the
 # gates first, then fly smoothly), crash -250 -> -500, facing 0.5 -> 0 (a guide early,
 # off at the end). best.pkl is then chosen by race points, not return.
-SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -250 --align_weight_start 0.5"
+SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --align_weight_start 0.5"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"

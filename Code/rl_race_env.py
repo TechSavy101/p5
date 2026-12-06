@@ -280,6 +280,9 @@ class RewardConfig:
     stall_penalty: float = 0.0      # paid when a stall ends the episode
     stall_as_crash: bool = False    # a stall pays crash_penalty instead (follows its schedule)
     timeout_as_failure: bool = False   # running out of time: terminated, pays crash_penalty
+    finish_at_last_board: bool = True  # the course is complete past its last board (gate_1_back),
+                                       # not the finish line: the finish gate is left out of the
+                                       # course and its stage's points are paid at the last board
 
 class RaceVecEnv:
     """n_worlds P5 races in one crazyflow Sim, each on its own random layout."""
@@ -474,7 +477,10 @@ class RaceVecEnv:
                     for l in self.true_legs[w] if l.kind != "finish"}
             if len(self.true_legs[w]) != N_LEGS:
                 raise ValueError("world %d has %d legs, PRIV_DIM assumes %d" % (w, len(self.true_legs[w]), N_LEGS))
-            self.courses[w] = GateCourse([Gate.from_dict(g) for g in spec["gates"]])
+            gates = spec["gates"]
+            if self.rcfg.finish_at_last_board and self.true_legs[w][-1].kind == "finish":
+                gates = gates[:-1]                         # complete past the last board
+            self.courses[w] = GateCourse([Gate.from_dict(g) for g in gates])
             self.racers[w].reset()
             k = starts[w][2] if w in starts else 0
             # a random start: the legs before it count as flown, for the course
@@ -496,6 +502,13 @@ class RaceVecEnv:
         self.plant.reset(mask)
         self._perceive(mask, p, v, yaw)
         return self._obs(p, v, yaw)
+
+    def _passed(self, w) -> int:
+        """Openings of world w's full course (spec["gates"], the finish included) counted as
+        passed: with finish_at_last_board a complete course counts the finish too, so
+        Wrapper.score() pays the last stage."""
+        c = self.courses[w]
+        return len(self.specs[w]["gates"]) if c.complete else c.passed
 
     # ------------------------------------------------------------------ random starts
     def _random_start(self, w):
@@ -536,6 +549,8 @@ class RaceVecEnv:
             k = next((i for i, sl in enumerate(s_leg) if sl > s), None)
             if k is None:
                 continue                                    # past the finish
+            if legs[k].kind == "finish" and self.rcfg.finish_at_last_board:
+                continue                                    # past the last board: nothing left to fly
             kind = "unknown_back" if (legs[k].kind == "unknown" and legs[k].back) else legs[k].kind
             if legs[k].along(p) > -START_BEFORE_M.get(kind, 0.40):
                 continue
@@ -712,7 +727,7 @@ class RaceVecEnv:
                     T["gate"][w] += rc.gate_bonus * k               # 0 turns the bonus off
                 elif ev.kind == MISSED:
                     T["miss"][w] += rc.miss_penalty
-            pts = score(self.specs[w], course.passed)[0]
+            pts = score(self.specs[w], self._passed(w))[0]
             T["score"][w] = rc.score_weight * (pts - self.pts[w])
             self.pts[w] = pts
             d = course.distance_to_next(p[w])
@@ -729,7 +744,7 @@ class RaceVecEnv:
                 if d < self.best_d[w] - rc.stall_min_m:
                     self.best_d[w], self.best_t[w] = d, self.t[w]
             complete[w] = course.complete
-            info["gates"][w] = course.passed
+            info["gates"][w] = self._passed(w)
             self.clearance[w] = gaps[w]
             if rc.close_call_padding_m > 0 and self.clearance[w] < rc.close_call_padding_m:
                 closeness = 1.0 - max(self.clearance[w], 0.0) / rc.close_call_padding_m

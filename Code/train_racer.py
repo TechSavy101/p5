@@ -764,6 +764,9 @@ def main(argv=None):
     ap.add_argument("--timeout_as_failure", action="store_true",
                     help="running out of time ends the episode as a failure paying --crash_penalty, "
                          "not a bootstrapped time-out")
+    ap.add_argument("--require_finish_line", action="store_true",
+                    help="the course is complete only across the finish line (the 9th gate), "
+                         "not past the last board (gate_1_back), the default")
     ap.add_argument("--stall_penalty", type=float, default=RewardConfig.stall_penalty,
                     help="Paid when a stall ends the episode.")
     a = ap.parse_args(argv)
@@ -816,7 +819,8 @@ def main(argv=None):
                                      action_rate_penalty=a.action_rate_penalty,
                                      stall_s=a.stall_s, stall_min_m=a.stall_min_m,
                                      stall_penalty=a.stall_penalty, stall_as_crash=a.stall_as_crash,
-                                     timeout_as_failure=a.timeout_as_failure), run_dir, resume=a.resume)
+                                     timeout_as_failure=a.timeout_as_failure,
+                                     finish_at_last_board=not a.require_finish_line), run_dir, resume=a.resume)
     return 0
 
 

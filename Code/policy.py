@@ -794,6 +794,9 @@ class RLRacer(FinalRacer):
          takes our Action as m/s, it does not scale it;
       4. FinalRacer's flight-box fence on the velocity, as a safety layer the
          network never had in training. After the finish: brake and hover.
+    The finish leg is flown by FinalRacer's scripted path (follow_leg), not the
+    network: training ends an episode at the last board (gate_1_back,
+    RewardConfig.finish_at_last_board), so the network never saw that leg.
     The network sees the measured velocity (state.velocity_ms: the change in
     position over the last frame), as it did in training.
     """
@@ -819,6 +822,7 @@ class RLRacer(FinalRacer):
         super().reset()
         if hasattr(self, "history"):        # FinalRacer.__init__ calls reset() before it exists
             self.history.reset()
+        self.scripted_finish = False        # flying the finish leg on FinalRacer's path
 
     def act(self, obs, state) -> Action:
         if self.K is None:
@@ -847,12 +851,24 @@ class RLRacer(FinalRacer):
         # 3. the network
         if leg is None:
             v_world, yaw_rate = self.brake(state), 0.0             # done: stop and hover
+        elif leg.kind == "finish":
+            # never trained on (see the class docstring): FinalRacer flies it, across
+            # the line square on and at any height, then stops behind it
+            if not self.scripted_finish:
+                self.scripted_finish = True
+                self.shaper.reset(self.shaper.v_prev)              # the path starts from the last command
+                self.log(state, "finish leg: scripted flight takes over from the network")
+            e = self.estimate(self.leg)
+            self.target = e.c.copy()
+            v_world = self.follow_leg(leg, e, state)
+            yaw_rate = self.yaw_command(yaw, heading(leg.normal), t)
         else:
             o = self.ro.build_obs(self, p, v, yaw, seen, self.history.past[0])
             raw = self.policy_net(o)
             self.history.push(raw)                                 # seen next frame, as in training
             v_body, yaw_rate = self.ro.raw_to_command(raw)
             v_world = body_to_world(v_body, yaw)
+            self.yaw_rate_prev = float(yaw_rate)                   # yaw_command()'s rate limit starts here
             self.target = self.estimate(self.leg).c.copy()
 
         # 4. the fence
