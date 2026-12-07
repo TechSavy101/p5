@@ -255,11 +255,17 @@ class PPO:
 
     # -- persistence ---------------------------------------------------------
     def save(self, path, extra=None):
-        with open(path, "wb") as fh:
+        # written aside, then renamed over the old one in one step: a copy taken mid-run (scp)
+        # or a job killed mid-save never gets a half-written checkpoint
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as fh:
             pickle.dump({"params": jax.device_get(self.params), "opt": jax.device_get(self.opt),
                          "obs_rms": self.obs_rms.state(), "priv_rms": self.priv_rms.state(),
                          "cfg": asdict(self.cfg), "obs_dim": OBS_DIM, "act_dim": ACT_DIM,
                          "priv_dim": PRIV_DIM, **(extra or {})}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
 
     def load(self, path):
         with open(path, "rb") as fh:
@@ -351,7 +357,7 @@ def set_log_std(agent: "PPO", value: float):
     agent.params = type(p)({**p, "params": inner})
 
 
-SCHEDULED_TERMS = ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight")
+SCHEDULED_TERMS = ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight", "close_call_penalty")
 
 
 def reward_schedule(cfg: PPOConfig) -> dict:
@@ -601,7 +607,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     race result per world as Wrapper.py would. video: save world view_world's flight
     (offscreen, 15 fps) to this path, .gif, or .mp4 if imageio-ffmpeg is installed.
     watch / video draw perception's estimates (perception_markers); follow: a chase
-    camera on the drone instead of the whole course. perception_dir: record every depth
+    camera on the drone instead of the whole course. The overlay counts the gates passed;
+    when the world ends, its last frame stays up with the outcome. perception_dir: record every depth
     image world view_world's perception is handed, draw what it found and the true
     opening on it, and save the frames, a video and errors.csv there (perception_debug)."""
     with open(path, "rb") as fh:
@@ -633,6 +640,13 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     step_i = 0
     if watch or video:
         import crazyflow_env as ce
+        # the finish line is not a gate to fly when the course ends at the last board
+        n_gates = N_LEGS - 1 if env.rcfg.finish_at_last_board else N_LEGS
+
+        def overlay(t, gates, status, n_det, n_acc):
+            return {"Gates": "%d / %d" % (min(gates, n_gates), n_gates), "Status": status,
+                    "Time": "%.1f s" % t, "Detections": "%d" % n_det, "Accepted": "%d" % n_acc}
+        end_text = None                                # the viewed world's final overlay
     while not over.all():
         a, _, _ = agent.act(obs, deterministic=True)
         step_i += 1
@@ -649,15 +663,20 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
             result[w] = (info["points"][w], info["time_s"][w], bool(info["complete"][w]),
                          bool(info["crashed"][w]), int(info["gates"][w]),
                          int(info["n_detections"][w]), int(info["n_accepted"][w]))
+            if (watch or video) and w == view_world:
+                _, t_end, comp, crash, g, n_det, n_acc = result[w]
+                end_text = overlay(t_end, g, "FINISHED" if comp else "CRASHED" if crash else "TIMED OUT",
+                                   n_det, n_acc)
+                if video and frames:                    # hold the outcome for 2 s
+                    frames += [np.asarray(ce.redraw(env.env, "rgb_array", end_text))] * 30
         # a world that ends is reset onto a new layout in the same step: stop drawing it
         if (watch or video) and not over[view_world]:
             marks = perception_markers(env, view_world)
             racer, t_run = env.racers[view_world], float(env.t[view_world])
             cam = {"paths": False,                      # no reference path: the policy has none
                    "time_s": t_run,
-                   "text": {"Time": "%.1f s" % t_run,
-                            "Detections": "%d" % racer.n_detections,
-                            "Accepted": "%d" % racer.n_accepted}}
+                   "text": overlay(t_run, int(info["gates"][view_world]), "flying",
+                                   racer.n_detections, racer.n_accepted)}
             if follow:                                 # chase camera: CAM's angles, closer in
                 cam.update(lookat=np.asarray(env.sim.data.states.pos[view_world, 0], float),
                            distance=2.0)
@@ -667,6 +686,13 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
                 frames.append(np.asarray(ce.draw(env.env, view_world, mode="rgb_array",
                                                  width=video_wh[0], height=video_wh[1],
                                                  markers=marks, **cam)))
+        elif watch:                                     # its last frame, until every world ends
+            ce.redraw(env.env, text=end_text)
+    if watch:                                           # leave time to read the outcome
+        t_close = time.time() + 3.0
+        while time.time() < t_close:
+            ce.redraw(env.env, text=end_text)
+            time.sleep(1 / 30)
     if video and frames:
         import imageio.v2 as imageio
         if video.lower().endswith(".gif"):
@@ -734,7 +760,7 @@ def main(argv=None):
                     help="what best.pkl keeps: the highest mean episode return over the last 200 "
                          "episodes (every reward term), or the most race points, then fastest finishes; "
                          "auto (default): points when a reward schedule runs, else return")
-    for k in ("accel_penalty", "action_rate_penalty", "align_weight"):
+    for k in (SCHEDULED_TERMS):
         ap.add_argument("--%s_start" % k, type=float, default=None,
                         help="schedule --%s: start at this value and move linearly to --%s "
                              "by --reward_ramp_steps (default: fixed)" % (k, k))

@@ -1083,10 +1083,27 @@ def draw(env: P5CourseEnv, w: int, flight: Optional[_Flight] = None, mode: str =
         _add_markers(viewer, env, w, flight, paths)
         for m in markers or ():
             viewer.add_marker(**m)
-        viewer._overlays.clear()                # the offscreen viewer never clears them itself
-        for label, value in (text or {}).items():
-            viewer.add_overlay(mujoco.mjtGridPos.mjGRID_TOPRIGHT, label, value)
+        env._last_markers = list(viewer._markers)       # for redraw(): a render clears them
+        _set_text(viewer, text)
     return sim.render(mode=mode, world=w, cam_config=CAM, width=width, height=height)
+
+
+def _set_text(viewer, text: Optional[dict]):
+    viewer._overlays.clear()                    # the offscreen viewer never clears them itself
+    for label, value in (text or {}).items():
+        viewer.add_overlay(mujoco.mjtGridPos.mjGRID_TOPRIGHT, label, value)
+
+
+def redraw(env: P5CourseEnv, mode: str = "human", text: Optional[dict] = None):
+    """Render the scene of the last draw() again, with new text: the poses draw() copied,
+    not the simulation's current ones (a world that ended is already on a new layout).
+    None if nothing has been drawn."""
+    if env.sim.viewer is None:
+        return None
+    viewer = env.sim.viewer._get_viewer(mode)
+    viewer._markers[:] = getattr(env, "_last_markers", [])
+    _set_text(viewer, text)
+    return env.sim.viewer.render(mode)
 
 
 def snapshots(env: P5CourseEnv, out_dir: str, width=1280, height=720):
