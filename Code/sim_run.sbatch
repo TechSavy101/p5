@@ -29,7 +29,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # closer to the next opening) or running out of time pays the crash penalty.
 # Arguments given to sbatch ("$@") come last and override any of these.
 REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --look_penalty -2 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_as_crash --timeout_as_failure"
-STARTS="--random_start --1.00"
+STARTS="--random_start --random_start_min_prob 0 --random_start_prob 1.00"
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
 NOISE=""
