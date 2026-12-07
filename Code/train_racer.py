@@ -117,6 +117,7 @@ class PPOConfig:
     crash_penalty_start: Optional[float] = None
     crash_penalty_full_at: float = 0.8
     align_weight_start: Optional[float] = None
+    close_call_penalty_start: Optional[float] = None
     reward_ramp_steps: int = 0              # 0: half of total_steps
     log_std_decay_steps: int = 0            # ... over this many env steps, then held (0: total_steps)
     seed: int = 0
@@ -760,7 +761,9 @@ def main(argv=None):
                     help="what best.pkl keeps: the highest mean episode return over the last 200 "
                          "episodes (every reward term), or the most race points, then fastest finishes; "
                          "auto (default): points when a reward schedule runs, else return")
-    for k in (SCHEDULED_TERMS):
+    for k in SCHEDULED_TERMS:
+        if k == "crash_penalty":
+            continue  # added below: it follows course progress, not steps
         ap.add_argument("--%s_start" % k, type=float, default=None,
                         help="schedule --%s: start at this value and move linearly to --%s "
                              "by --reward_ramp_steps (default: fixed)" % (k, k))
@@ -890,6 +893,7 @@ def main(argv=None):
                     crash_penalty_start=a.crash_penalty_start,
                     crash_penalty_full_at=a.crash_penalty_full_at,
                     align_weight_start=a.align_weight_start,
+                    close_call_penalty_start=a.close_call_penalty_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
