@@ -419,7 +419,8 @@ class RewardConfig:
     gate_bonus: float = 100.0       # per window passed; x k for the course's k-th window (gate_bonus_ramp)
     gate_bonus_ramp: bool = True    # False: the same gate_bonus for every window
     progress_weight: float = 10.0    # per metre closer to the next true opening
-    crash_penalty: float = -50.0    # board contact, geofence, floor: episode over
+    crash_penalty: float = -50.0    # board contact, geofence, floor: episode over (train_racer.py's
+                                    # --crash_penalty_start scales it with course progress)
     miss_penalty: float = -10.0     # crossed a window's plane outside its opening
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing
     finish_bonus_min: float = 0.0   # ... but never less than this, however slow the finish

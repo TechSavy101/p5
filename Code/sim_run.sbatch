@@ -28,14 +28,16 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # Stopping is a failure as costly as a crash: a stall (3 s without getting 0.3 m
 # closer to the next opening) or running out of time pays the crash penalty.
 # Arguments given to sbatch ("$@") come last and override any of these.
-REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --look_penalty -2 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_as_crash --timeout_as_failure"
+REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --look_penalty -10 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_penalty -300 --slow_penalty -.75 --timeout_as_failure"
 STARTS="--random_start --random_start_min_prob 0 --random_start_prob 1.00"
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
 NOISE=""
 # Reward schedule: over the whole run (--reward_ramp_steps, 0: total steps) each term
 # below moves linearly from its _start value to the value in REWARD: jerk penalties
-# 0 -> full (learn to pass the gates first, then fly smoothly), crash -50 -> -300.
+# 0 -> full (learn to pass the gates first, then fly smoothly). The crash penalty goes
+# -50 -> -300 with how much of the course the drone flies instead of with steps: full
+# once it passes 80% of the legs (--crash_penalty_full_at; best over 200 episodes so far).
 # best.pkl is then chosen by race points, not return.
 # Looking: windows move up to 0.3 m / 20 deg from the map (--shift/--yaw, race day's
 # P5_MAP_JITTER test), so flying on the map alone misses; detections are noisier far

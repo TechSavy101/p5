@@ -112,7 +112,10 @@ class PPOConfig:
     # RewardConfig value (the usual flag) by reward_ramp_steps env steps (None: fixed)
     accel_penalty_start: Optional[float] = None
     action_rate_penalty_start: Optional[float] = None
+    # ... except crash_penalty, which follows how much of the course the drone flies
+    # (course_progress), not env steps: crash_penalty in full at crash_penalty_full_at
     crash_penalty_start: Optional[float] = None
+    crash_penalty_full_at: float = 0.8
     align_weight_start: Optional[float] = None
     reward_ramp_steps: int = 0              # 0: half of total_steps
     log_std_decay_steps: int = 0            # ... over this many env steps, then held (0: total_steps)
@@ -357,17 +360,31 @@ def reward_schedule(cfg: PPOConfig) -> dict:
             if getattr(cfg, k + "_start") is not None}
 
 
-def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int) -> RewardConfig:
+def course_progress(flown, ended_at) -> float:
+    """The share of the course the drone flies, 0 to 1: over a set of finished episodes,
+    the legs passed out of the legs there were to pass. flown: legs passed in each
+    episode; ended_at: legs passed on the whole course, a random start's credited ones
+    included. So legs skipped by a random start count neither for nor against it."""
+    flown, ended_at = np.asarray(flown), np.asarray(ended_at)
+    to_fly = N_LEGS - (ended_at - flown)
+    return float(flown.sum() / max(to_fly.sum(), 1))
+
+
+def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int, progress: float) -> RewardConfig:
     """The reward after `steps` env steps: each scheduled term linear from its start value
-    to its value in `final` over cfg.reward_ramp_steps (half of cfg.total_steps when 0),
-    then held; every other term as in `final`."""
+    to its value in `final` over cfg.reward_ramp_steps (cfg.total_steps when 0), then held;
+    every other term as in `final`. crash_penalty ignores steps: it is linear in `progress`
+    (course_progress, its best so far), from its start value at 0 to its value in `final`
+    at cfg.crash_penalty_full_at."""
     sched = reward_schedule(cfg)
     if not sched:
         print(f"Returning final state for config-> {final}")
         return final
     span = cfg.reward_ramp_steps if cfg.reward_ramp_steps > 0 else cfg.total_steps
-    f = min(1.0, steps / max(span, 1))
-    return dc_replace(final, **{k: v0 + f * (getattr(final, k) - v0) for k, v0 in sched.items()})
+    f_steps = min(1.0, steps / max(span, 1))
+    f_crash = min(1.0, progress / max(cfg.crash_penalty_full_at, 1e-6))
+    f = {k: f_crash if k == "crash_penalty" else f_steps for k in sched}
+    return dc_replace(final, **{k: v0 + f[k] * (getattr(final, k) - v0) for k, v0 in sched.items()})
 
 
 def random_start_prob(cfg: PPOConfig, steps: int) -> float:
@@ -384,9 +401,12 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     os.makedirs(run_dir, exist_ok=True)
     agent = PPO(cfg)
     done_steps = 0
+    progress = 0.0                                  # the best course_progress so far (never falls, so
+                                                    # flying worse does not make crashing cheaper)
     if resume:
         d = agent.load(resume)
         done_steps = int(d.get("steps", 0))
+        progress = float(d.get("course_progress", 0.0))
         print("resumed %s at %d steps" % (resume, done_steps))
     env = make_env(cfg, perturb, reward)
     print(env.splat.describe() if env.splat is not None
@@ -436,7 +456,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
             if sched:                                   # this rollout's reward weights
-                env.rcfg = scheduled_reward(cfg, reward, done_steps)
+                env.rcfg = scheduled_reward(cfg, reward, done_steps, progress)
             buf = {k: np.zeros((T, N) + s, np.float32) for k, s in
                    (("obs", (OBS_DIM,)), ("priv", (PRIV_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
                     ("rew", ()), ("done", ()))}
@@ -486,6 +506,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                      else np.zeros(len(REWARD_TERMS)))
             end_g = np.array([e[8] for e in recent]) if recent else np.zeros(0, int)
             n_rec = max(len(recent), 1)
+            if len(recent) == 200:                      # enough episodes to judge by
+                progress = max(progress, course_progress(gates, end_g))
             ends = [round(100.0 * float(np.sum(end_g == g)) / n_rec, 1) for g in end_gates]
             ends += [round(100.0 * float(np.sum((end_g == g) & crash.astype(bool))) / n_rec, 1) for g in end_gates[:-1]]
             ends += [round(100.0 * float(np.sum((end_g == g) & stall.astype(bool))) / n_rec, 1) for g in end_gates[:-1]]
@@ -503,9 +525,10 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 print("          random starts now %.1f%%" % (100 * env.random_start_prob))
             if sched:
-                print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched))
+                print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched)
+                      + ("  (best course progress %.0f%%)" % (100 * progress) if "crash_penalty" in sched else ""))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
-            agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
+            agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps, "course_progress": progress})
             # best: the highest mean return of the last 200 episodes (every reward term), or
             # with best_by="points" the most points, then the fastest finishes
             if recent:
@@ -513,7 +536,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                        else P.mean() - (0.01 * ft.mean() if len(ft) else 1.0))
                 if key > best:
                     best = key
-                    agent.save(os.path.join(run_dir, "best.pkl"), {"steps": done_steps})
+                    agent.save(os.path.join(run_dir, "best.pkl"), {"steps": done_steps, "course_progress": progress})
     finally:
         fh.close()
         env.close()
@@ -711,10 +734,17 @@ def main(argv=None):
                     help="what best.pkl keeps: the highest mean episode return over the last 200 "
                          "episodes (every reward term), or the most race points, then fastest finishes; "
                          "auto (default): points when a reward schedule runs, else return")
-    for k in ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight"):
+    for k in ("accel_penalty", "action_rate_penalty", "align_weight"):
         ap.add_argument("--%s_start" % k, type=float, default=None,
                         help="schedule --%s: start at this value and move linearly to --%s "
                              "by --reward_ramp_steps (default: fixed)" % (k, k))
+    ap.add_argument("--crash_penalty_start", type=float, default=None,
+                    help="schedule --crash_penalty by how much of the course the drone flies, not by "
+                         "steps: this value at none of it, --crash_penalty at "
+                         "--crash_penalty_full_at (default: fixed)")
+    ap.add_argument("--crash_penalty_full_at", type=float, default=PPOConfig.crash_penalty_full_at,
+                    help="with --crash_penalty_start: the share of the course's legs (0-1, the best "
+                         "mean over 200 episodes so far) at which --crash_penalty applies in full")
     ap.add_argument("--reward_ramp_steps", type=float, default=0,
                     help="env steps over which the --*_start terms reach their values "
                          "(default 0: half of --steps), then hold")
@@ -832,6 +862,7 @@ def main(argv=None):
                     accel_penalty_start=a.accel_penalty_start,
                     action_rate_penalty_start=a.action_rate_penalty_start,
                     crash_penalty_start=a.crash_penalty_start,
+                    crash_penalty_full_at=a.crash_penalty_full_at,
                     align_weight_start=a.align_weight_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,

@@ -6,3 +6,5 @@ runs/
 
 # MuJoCo logs (written to whichever directory a script runs from)
 MUJOCO_LOG.TXT
+__pycache__
+racer*
