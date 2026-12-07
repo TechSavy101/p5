@@ -16,8 +16,9 @@ IMAGES: what FinalRacer's perception is handed (RaceVecEnv's `images`).
   --noise   no images and no finder: the racer's estimates are the world's TRUE layout
             plus noise: a small offset per board per episode (--noise-pos, --noise-z,
             --noise-yaw) and per-detection noise growing with range and view angle
-            (--noise-jitter[-per-m], --noise-jitter-yaw[-per-m]), averaged over detections,
-            once the opening is in the camera's field of view (RaceVecEnv images="noise").
+            (--noise-jitter[-per-m], --noise-jitter-yaw[-per-m]), whenever the real finder
+            would detect the opening, accepted and blended by FinalRacer.locate()
+            (RaceVecEnv images="noise").
             ~40x an mjx step's speed, so train on it; --eval then flies on mjx unless
             told otherwise.
   --splat   RGB + depth rendered from the Gaussian splat, each world's boards cut
@@ -751,7 +752,7 @@ def main(argv=None):
     ap.add_argument("--noise-jitter-yaw-per-m", type=float, default=LayoutNoise.jitter_yaw_per_m_deg,
                     help="--noise: ... plus this per metre of range (deg/m)")
     ap.add_argument("--noise-no-fuse", action="store_true",
-                    help="--noise: each detection replaces the estimate (default: inverse-variance average)")
+                    help="--noise: each detection replaces the estimate (default: blended as FinalRacer.locate() does)")
     ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
@@ -779,9 +780,10 @@ def main(argv=None):
                     help="Per frame x cos(angle between the drone's forward axis and the next "
                          "window's ESTIMATED normal): + facing along it, - facing back (0: off).")
     ap.add_argument("--look_penalty", type=float, default=RewardConfig.look_penalty,
-                    help="Per frame with the next opening's ESTIMATED centre straight behind (180 deg off "
-                         "the camera), or above or below its image; falling linearly to 0 at "
-                         "10 deg to the side and 5 deg in height (<= 0; 0: off).")
+                    help="Per frame the finder would not detect the next opening, but would if the drone "
+                         "turned to it at its height: this with it straight behind, or above or below "
+                         "the image, 60%% of it at the image's side edge; 0 while detected "
+                         "(<= 0; 0: off).")
     ap.add_argument("--accel_penalty", type=float, default=RewardConfig.accel_penalty,
                     help="Per frame x |change in measured velocity / dt|^2 ((m/s^2)^2; ~13 at the "
                          "20 deg tilt limit): against jerky flight (<= 0; 0: off).")

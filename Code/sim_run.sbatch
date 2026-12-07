@@ -39,12 +39,12 @@ NOISE=""
 # best.pkl is then chosen by race points, not return.
 # Looking: windows move up to 0.3 m / 20 deg from the map (--shift/--yaw, race day's
 # P5_MAP_JITTER test), so flying on the map alone misses; detections are noisier far
-# away and seen obliquely, and are averaged (LayoutNoise), so nearer, squarer, more
+# away and seen obliquely, and are blended by locate() (LayoutNoise), so nearer, squarer, more
 # looks give better estimates; --info_weight pays 200 per metre each frame's perception
 # brings the estimate of the window flown to closer to the truth (it replaces the
 # facing term, --align_weight 0). It only pays once a window is in view, so --look_penalty
-# charges up to 2 a frame for pointing the camera away from the next window,
-# to its side or flying too far above or below it.
+# charges up to 2 a frame the next window goes undetected because the camera
+# points to its side or the drone flies too far above or below it.
 SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"

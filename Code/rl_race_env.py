@@ -46,11 +46,13 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
               world's TRUE layout plus noise (LayoutNoise). Each board gets one
               large random offset per episode (centre and yaw, shared by its
               front and back legs) and each update a little jitter on top. An
-              opening counts as seen when its WHOLE true hole is in the camera's
-              field of view (level camera, the contract's FOV and aspect;
-              _hole_in_view), as the finder needs to trust what it found,
+              opening is detected when the finder would detect it (_sight: the
+              true hole in a level camera, the contract's FOV and aspect, put
+              to the finder's own tests; a racing window cut on one image axis
+              still counts along the other, and other boards block the view),
               within NOISE_RANGE_M, ahead of its plane, and the racer would
-              look (not frozen, farther than NO_DETECT_RANGE). Until a leg is
+              look (not frozen, farther than NO_DETECT_RANGE). FinalRacer's own
+              locate() then accepts or rejects it and blends it in. Until a leg is
               first seen the racer keeps its prior (the training map), as in
               flight. Seen frames count as hits, so locked / frozen / seen mean
               what they do on race day. MJX is skipped entirely (contacts come
@@ -161,20 +163,20 @@ train_racer.py logs per finished episode.
                 this frame's perception: locate()'s, or images="noise"'s)),
                 horizontal: +align_weight facing along it, -align_weight
                 facing back. 0 once the race is done.
-    look        every frame, look_penalty x how far the camera points off the next
-                opening, the ESTIMATED centre of the leg the racer flies to. Sideways:
-                the horizontal angle off the body's x axis, 0 within LOOK_FREE_DEG,
-                rising linearly to 1 at 180 deg (straight behind, as the next opening is
-                at the turnaround: every degree turned pays). Height: the angle above or below the
-                level camera, 0 within LOOK_FREE_UP_DEG, rising linearly to 1 where
-                the centre leaves the image's top or bottom (21 deg); the camera
-                cannot tilt, so the drone must fly at the opening's height. The two
-                combine as 1 - (1 - side)(1 - height): at most 1, and either still pays
-                while the other is large. Only where perception would look (not frozen, farther than
-                NO_DETECT_RANGE). A cost for looking away, not pay for looking, so
-                hovering in front of an opening earns nothing. (align asks for the
-                opening's DIRECTION, which a drone off to its side can match with the
-                opening out of view.)
+    look        every frame the finder would NOT detect the next opening (_finder_sees, the
+                rule images="noise" detects by) but would if the drone turned to it and
+                flew at its height: look_penalty x how far off it is. Nothing is charged
+                while it is detected (one trusted image axis is enough), where no turn or
+                climb would help (too near, too oblique, behind another board), or where
+                perception would not look (frozen, within NO_DETECT_RANGE). The TRUE
+                opening, as detections are. Sideways: the horizontal angle off the body's
+                x axis, rising to LOOK_EDGE_COST at the image's side (30 deg), then on to
+                1 at 180 deg (straight behind, as the next opening is at the turnaround:
+                every degree turned pays). Height: the angle above or below the level
+                camera, rising to 1 at the image's top or bottom (21 deg). The two combine
+                as 1 - (1 - side)(1 - height): at most 1, and either still pays while the
+                other is large. A cost for not seeing, not pay for seeing, so hovering in
+                front of an opening earns nothing.
     info        every frame, info_weight x how much this frame's perception brought the
                 ESTIMATE of the leg the racer flies to closer to the TRUE opening:
                 error = |centre error| + info_yaw_m_per_rad x facing error (rad).
@@ -222,12 +224,15 @@ from splat_hitl.gates import PASSED, MISSED, Gate, GateCourse      # noqa: E402
 from splat_hitl.policy import PolicyState                          # noqa: E402
 
 import policy as racer_mod                                          # noqa: E402  FinalRacer
+import perception                                                   # noqa: E402  the finder's thresholds
 import race_obs                                                     # noqa: E402  obs / action, shared with RLRacer
 from race_obs import ACT_DIM, KINDS, OBS_DIM                        # noqa: E402,F401  (train_racer imports these)
 from Wrapper import score                                           # noqa: E402  the race's points
 
 CONTROL_HZ = 15
-NOISE_RANGE_M = 4.0             # images="noise": seen no farther than the depth image reaches
+NOISE_RANGE_M = perception.EMPTY_M   # images="noise": seen no farther than the depth image reaches
+OCCLUDED_MAX = 0.10             # ... with at most this share of the visible hole behind another board
+OCCLUSION_GRID = 6              # ... tested on this many rays a side
 NOISE_ASPECT = 213.0 / 320.0    # ... in the contract's image (p5_contract.json), FOV policy.FOV_X_DEG
 N_LEGS = 9                      # course_map: 3 gates, the window, its back, 3 gates back, finish
 REF_AHEAD_M = (0.5, 1.0, 2.0)   # critic: reference path points this far on (arc length)
@@ -257,9 +262,8 @@ START_TRIES = 50                # samples before falling back on the layout's st
 # gate back after it
 FOCUS_LEG_NAMES = ("window", "window_back", "gate_3_back")
 LOOK_BEYOND_M = 1.0             # face a point this far past the next window (flyby's rule)
-LOOK_FREE_DEG = 10.0            # look: this far off the opening is free (the unknown window is cut by
-                                # the image frame, and rejected, 15 deg off at 0.9 m)
-LOOK_FREE_UP_DEG = 5.0          # ... above or below it (the image is only 21 deg to its top and bottom)
+LOOK_EDGE_COST = 0.6            # look: the sideways cost with the opening at the image's side edge; the
+                                # rest is spread over the turn from there to straight behind
 DRONE_RADIUS_M = 0.086          # the drone's collision sphere (crazyflow_env)
 SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop ticks every 6
 
@@ -272,12 +276,13 @@ class LayoutNoise:
     its board (a bias no number of looks removes; the run back shares it) plus noise
     that grows with range and with how obliquely the board is seen:
         sd = (jitter + jitter_per_m x range) / max(cos(view angle to the board's normal), 0.3)
-    With fuse, detections are averaged by inverse variance into the estimate (the
-    first replaces the map's prior), so closer, squarer and more looks give a better
-    estimate, as FinalRacer.locate()'s blending does; without, each replaces it.
+    FinalRacer.locate() then treats it as a real detection: rejected if it jumps too far
+    or faces the wrong way, else blended into the estimate (the first replaces the map's
+    prior; later ones are a running average; the run back only nudges the outbound
+    measurement). Without fuse, each accepted whole-hole detection replaces the estimate.
     However far or oblique the look, a measured centre stays in the hole: at most
     (the hole's smaller side / 2 - DRONE_RADIUS_M) from the true one in the board's
-    plane, so the drone fits through at it. An average of such centres does too."""
+    plane, so the drone fits through at it."""
     pos_m: float = 0.02             # per-episode offset of each board's centre, sd per horizontal axis
     z_m: float = 0.01               # ... vertical sd
     yaw_deg: float = 1.0            # ... of its facing, sd
@@ -285,20 +290,45 @@ class LayoutNoise:
     jitter_per_m: float = 0.02      # ... plus this per metre of range (1 m: 4 cm, 3 m: 8 cm)
     jitter_yaw_deg: float = 1.0     # ... on the facing, sd, at 0 m
     jitter_yaw_per_m_deg: float = 1.5   # ... plus this per metre (1 m: 2.5 deg, 3 m: 5.5 deg)
-    fuse: bool = True               # average detections (inverse variance); False: each replaces
+    fuse: bool = True               # blend detections as locate() does; False: each replaces
 
 
 def world_boxes(env, w):
     """World w's boards and stands as world-frame boxes: centres (K, 3), rotations
-    (K, 3, 3), half sizes (K, 3). Ground truth: reward and contacts only."""
-    cs, Rs, hss = [], [], []
+    (K, 3, 3), half sizes (K, 3), the board each belongs to (K,). Ground truth: reward,
+    contacts and images="noise"'s occlusion only."""
+    cs, Rs, hss, owner = [], [], [], []
     for name, (o, R) in env.layouts[w].poses.items():
         board = env.boards[name]
         for c, hs in board.boxes + board.stands:
             cs.append(o + R @ c)
             Rs.append(R)
             hss.append(hs)
-    return np.array(cs), np.array(Rs), np.array(hss)
+            owner.append(name)
+    return np.array(cs), np.array(Rs), np.array(hss), np.array(owner)
+
+
+def _clip_poly(q, axis, sign, lim):
+    """Convex polygon q (N, 2) cut to sign * q[:, axis] <= lim."""
+    out = []
+    for a, b in zip(q, np.roll(q, -1, axis=0)):
+        da, db = sign * a[axis] - lim, sign * b[axis] - lim
+        if da <= 0:
+            out.append(a)
+        if (da < 0 < db) or (db < 0 < da):
+            out.append(a + (b - a) * (da / (da - db)))
+    return np.array(out).reshape(-1, 2)
+
+
+def _poly_area_centroid(q):
+    """Area and centroid of polygon q (N, 2)."""
+    x, y = q.T
+    x1, y1 = np.roll(x, -1), np.roll(y, -1)
+    cr = x * y1 - x1 * y
+    A = cr.sum() / 2.0
+    if abs(A) < 1e-9:
+        return 0.0, q.mean(0)
+    return abs(A), np.array([((x + x1) * cr).sum(), ((y + y1) * cr).sum()]) / (6.0 * A)
 
 
 def box_clearance(p, cs, Rs, hss) -> float:
@@ -402,7 +432,7 @@ class RewardConfig:
     action_rate_penalty: float = 0.0   # per frame x |a_t - a_t-1|^2 (the clipped network output)
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
     align_weight: float = 0.5       # per frame x cos(body x, the next leg's estimated normal)
-    look_penalty: float = 0.0       # per frame, camera fully off the next opening, sideways or in height (_look_away)
+    look_penalty: float = 0.0       # per frame the next opening goes undetected, x how far off the camera is (_look_away)
     stall_s: float = 3.0            # end the episode after this long without getting closer (0: off)
     stall_min_m: float = 0.10       # ... closer, by at least this, than its best to the next opening
     stall_penalty: float = 0.0      # paid when a stall ends the episode
@@ -589,24 +619,31 @@ class RaceVecEnv:
         return out
 
     def _look_away(self, p, yaw) -> np.ndarray:
-        """(n,) how far each camera points off the ESTIMATED centre of the opening its racer
-        flies to, sideways and in height (see "look" in the module docstring): 0 when both
-        are within their free angles, at most 1; 0 where perception would not look
-        (_find_opening: frozen, near, the finish, done)."""
+        """(n,) how far each camera points off the opening its racer flies to, where that
+        costs a detection (see "look" in the module docstring): 0 when the finder would
+        detect it, or could not by turning or climbing; at most 1."""
         out = np.zeros(self.n)
-        up_full = math.degrees(math.atan(self.tan_y))       # the image's top and bottom edge
+        side_edge, up_edge = math.atan(self.tan_x), math.atan(self.tan_y)   # the image's edges
         for w in range(self.n):
-            leg = self.racers[w].next_leg
-            if leg is None or leg.kind == "finish":
+            r = self.racers[w]
+            leg = r.next_leg
+            if leg is None or leg.kind == "finish" or self.seen[w]:
                 continue
-            e = race_obs.peek_estimate(self.racers[w], self.racers[w].leg)    # never creates one
+            e = race_obs.peek_estimate(r, r.leg)            # never creates one
             if e.frozen or -e.along(p[w]) <= racer_mod.NO_DETECT_RANGE:
-                continue
-            d = e.c - p[w]
-            off = abs(racer_mod.wrap_pi(math.atan2(d[1], d[0]) - yaw[w]))
+                continue                                    # _find_opening() would not look
+            if self._finder_sees(w, r.leg, p[w], yaw[w]) is not None:
+                continue                                    # detected, but locate() refused it
+            c = self.true_legs[w][r.leg].centre
+            d = c - p[w]
+            bearing = math.atan2(d[1], d[0])
+            if self._finder_sees(w, r.leg, np.array([p[w, 0], p[w, 1], c[2]]), bearing) is None:
+                continue                                    # no turn or climb would help
+            off = abs(racer_mod.wrap_pi(bearing - yaw[w]))
             up = abs(math.atan2(d[2], math.hypot(d[0], d[1])))      # the camera is level
-            side = max((math.degrees(off) - LOOK_FREE_DEG) / (180.0 - LOOK_FREE_DEG), 0.0)
-            high = np.clip((math.degrees(up) - LOOK_FREE_UP_DEG) / (up_full - LOOK_FREE_UP_DEG), 0.0, 1.0)
+            side = (LOOK_EDGE_COST * off / side_edge if off < side_edge else
+                    LOOK_EDGE_COST + (1.0 - LOOK_EDGE_COST) * (off - side_edge) / (math.pi - side_edge))
+            high = min(up / up_edge, 1.0)
             out[w] = 1.0 - (1.0 - side) * (1.0 - high)
         return out
 
@@ -841,10 +878,31 @@ class RaceVecEnv:
             # -------------------------------------------------------------------
             self.seen[w] = seen is not None
 
-    def _hole_in_view(self, w, k, p, yaw) -> bool:
-        """Is the whole hole of world w's leg k inside the image (level camera at p, yaw)?
-        The TRUE hole's corners: the opening of a racing window, the bounding box of the
-        unknown window's hole (measured: 0.66 x 0.58 m, more than its 0.54 x 0.35 m opening)."""
+    def _finder_sees(self, w, k, p, yaw):
+        """_sight() for a drone before leg k's TRUE plane and within NOISE_RANGE_M of it;
+        None (no detection) elsewhere."""
+        tl = self.true_legs[w][k]
+        d = tl.centre - p
+        if d[0] * tl.normal[0] + d[1] * tl.normal[1] <= 0.0:
+            return None                                     # past its plane
+        rng_ = math.cos(yaw) * d[0] + math.sin(yaw) * d[1]  # depth along the optical axis
+        if rng_ <= 1e-6 or rng_ > NOISE_RANGE_M:
+            return None
+        return self._sight(w, k, p, yaw)
+
+    def _sight(self, w, k, p, yaw):
+        """Would the finder get a detection of world w's leg k from a level camera at p, yaw?
+        None: no. Otherwise (u_ok, v_ok): the image axes (horizontal, vertical) its
+        position is trusted along, as perception._clip_trust() gives them.
+
+        The TRUE hole (the opening of a racing window; the bounding box of the unknown
+        window's) is projected, cut to the image, and put to the finder's own tests:
+          * what is left must hold a circle of MIN_RADIUS_M (this also refuses a board
+            seen too obliquely);
+          * an axis the frame cuts is not trusted; the other one only if the rest is a
+            rectangle whose centroid the cut does not move. The unknown window's hole
+            is irregular, so any cut refuses it;
+          * at most OCCLUDED_MAX of what is left may be behind another board or stand."""
         name = self.true_legs[w][k].name.replace("_back", "")
         lay = self.env.layouts[w]
         board = self.env.boards.get(name) or self.env.variants[lay.variant]
@@ -856,32 +914,86 @@ class RaceVecEnv:
         else:
             (hw, hh), (_, oy, oz) = np.asarray(board.opening_wh) / 2.0, board.opening_offset
             y0, z0, y1, z1 = oy - hw, oz - hh, oy + hw, oz + hh
-        q = np.array([(0.0, y, z) for y in (y0, y1) for z in (z0, z1)]) @ R.T + o - p
+        q = np.array([(0.0, y0, z0), (0.0, y1, z0), (0.0, y1, z1), (0.0, y0, z1)]) @ R.T + o - p
         c, s = math.cos(yaw), math.sin(yaw)
         fwd = c * q[:, 0] + s * q[:, 1]                     # depth along the optical axis
-        left = c * q[:, 1] - s * q[:, 0]
-        return bool(np.all((fwd > 1e-6) & (np.abs(left) <= fwd * self.tan_x)
-                           & (np.abs(q[:, 2]) <= fwd * self.tan_y)))
+        if fwd.min() < 0.05:
+            return None
+        # the image plane at unit depth: x right, y down
+        img = np.stack([(s * q[:, 0] - c * q[:, 1]) / fwd, -q[:, 2] / fwd], 1)
+        tx, ty = self.tan_x, self.tan_y
+        for axis, sign, lim in ((0, 1, tx), (0, -1, tx), (1, 1, ty), (1, -1, ty)):
+            img = _clip_poly(img, axis, sign, lim)
+            if len(img) < 3:
+                return None
+        lo, hi = img.min(0), img.max(0)
+        size = hi - lo
+        depth = float(fwd.mean())
+        if 0.5 * size.min() * depth < perception.MIN_RADIUS_M:
+            return None
+
+        def on_frame(axis, sign, lim):                      # share of the hole's side the frame cuts
+            on = img[np.abs(sign * img[:, axis] - lim) < 1e-9, 1 - axis]
+            return (np.ptp(on) if len(on) else 0.0) / size[1 - axis] > perception.CLIP_MAX
+
+        sides = {(0, 1): on_frame(0, 1, tx), (0, -1): on_frame(0, -1, tx),
+                 (1, 1): on_frame(1, 1, ty), (1, -1): on_frame(1, -1, ty)}
+        cut = (sides[0, 1] or sides[0, -1], sides[1, 1] or sides[1, -1])
+        if any(cut):
+            area, cen = _poly_area_centroid(img)
+            if all(cut) or board.holes or area / (size[0] * size[1]) < perception.RECT_FILL:
+                return None
+            ax = 0 if cut[0] else 1                         # the cut axis; the other may be trusted
+            rest = img                                      # crop a little more on the cut sides
+            for sign in (1, -1):
+                if sides[ax, sign]:
+                    edge = hi[ax] if sign > 0 else -lo[ax]
+                    rest = _clip_poly(rest, ax, sign, edge - perception.CROP_FRAC * size[ax])
+            if len(rest) < 3:
+                return None
+            moved = abs(_poly_area_centroid(rest)[1][1 - ax] - cen[1 - ax]) * depth
+            if moved > perception.CROP_TOL_M:
+                return None
+        if self._occluded(w, board.name, o, R[:, 0], p, c, s, lo, hi) > OCCLUDED_MAX:
+            return None
+        return not cut[0], not cut[1]
+
+    def _occluded(self, w, board_name, o, n, p, c, s, lo, hi) -> float:
+        """The share of the image box lo..hi (unit depth; the visible hole of the board at o,
+        normal n) in which another board or a stand is nearer than that board."""
+        cs, Rs, hss, owner = self.obstacles[w]
+        g = (np.arange(OCCLUSION_GRID) + 0.5) / OCCLUSION_GRID
+        x, y = (v.ravel() for v in np.meshgrid(lo[0] + g * (hi[0] - lo[0]), lo[1] + g * (hi[1] - lo[1])))
+        ray = np.stack([c + s * x, s - c * x, -y], 1)       # world directions, unit camera depth
+        t_board = ((o - p) @ n) / (ray @ n)                 # ... meet the board's plane here
+        keep = (owner != board_name) & (np.linalg.norm(cs - p, axis=1) - np.linalg.norm(hss, axis=1)
+                                        < np.linalg.norm(ray * t_board[:, None], axis=1).max())
+        if not keep.any():
+            return 0.0
+        Rk, hk = Rs[keep], hss[keep]
+        a = np.einsum("kji,kj->ki", Rk, p - cs[keep])[:, None, :]      # the camera, each box's frame
+        d = np.einsum("kji,rj->kri", Rk, ray)
+        d = np.where(np.abs(d) < 1e-9, 1e-9, d)
+        t1, t2 = (-hk[:, None] - a) / d, (hk[:, None] - a) / d
+        near, far = np.minimum(t1, t2).max(-1), np.maximum(t1, t2).min(-1)
+        hit = (near <= far) & (far > 0.0) & (near < t_board)
+        return float(hit.any(0).mean())
 
     def _noisy_estimate(self, w, r, p, yaw):
-        """images="noise": if the racer would look and the opening is in view, fold a
-        noisy measurement of the true opening into its estimate (LayoutNoise) and count
-        a hit. Returns the new centre, or None (not seen), as locate() does."""
+        """images="noise": if the racer would look and the finder would see the opening
+        (_finder_sees), measure it with noise (LayoutNoise) and hand that to the racer's own
+        locate(), which accepts or rejects it and folds it in. Returns the new centre, or
+        None (not seen, or rejected), as locate() does."""
         e = r.estimate(r.leg)
         if e.frozen or -e.along(p) <= racer_mod.NO_DETECT_RANGE:
             return None                                     # _find_opening() would not look
+        trust = self._finder_sees(w, r.leg, p, yaw)
+        if trust is None:
+            return None
         tl = self.true_legs[w][r.leg]
         n_t = np.array([tl.normal[0], tl.normal[1], 0.0])
         n_t /= max(np.linalg.norm(n_t), 1e-9)
         d = tl.centre - p
-        if float(-d @ n_t) >= 0.0:
-            return None                                     # past its true plane
-        c, s = math.cos(yaw), math.sin(yaw)
-        rng_ = c * d[0] + s * d[1]                          # depth along the optical axis
-        if rng_ <= 1e-6 or rng_ > NOISE_RANGE_M:
-            return None
-        if not self._hole_in_view(w, r.leg, p, yaw):
-            return None                                     # out of the field of view, or cut by its edge
         nz = self.noise
         dist = float(np.linalg.norm(d))
         dh = np.array([d[0], d[1], 0.0])
@@ -896,36 +1008,14 @@ class RaceVecEnv:
         in_plane *= min(1.0, r_max / max(float(np.linalg.norm(in_plane)), 1e-9))
         m_c = tl.centre + along + in_plane
         m_n = _turn(n_t, dyaw + self.noise_rng.normal(0.0, sd_yaw))
-        w_c, w_y = 1.0 / sd ** 2, 1.0 / sd_yaw ** 2
-        prec = self._precision(r, e) if nz.fuse else None
-        if prec is None:                                    # the map's prior (or no fusing): replace
-            e.c, e.n = m_c, m_n
-            e.prec, e.prec_yaw = w_c, w_y
-        else:
-            P, Py = prec
-            e.c = (P * e.c + w_c * m_c) / (P + w_c)
-            h = math.atan2(e.n[1], e.n[0])
-            dh_ = math.atan2(m_n[1], m_n[0]) - h
-            h += (w_y / (Py + w_y)) * math.atan2(math.sin(dh_), math.cos(dh_))
-            e.n = np.array([math.cos(h), math.sin(h), 0.0])
-            e.prec, e.prec_yaw = P + w_c, Py + w_y
-        e.hits += 1
-        r.n_detections += 1                                 # locate() counts them otherwise
-        r.n_accepted += 1
-        return e.c.copy()
-
-    @staticmethod
-    def _precision(r, e):
-        """(centre, yaw) inverse variances behind estimate e, or None when it is only the
-        map's prior. A run-back estimate starts from the outbound one (estimate()
-        anchors it there), so it inherits that one's precision."""
-        if hasattr(e, "prec"):
-            return e.prec, e.prec_yaw
-        if e.hits <= 0 or e.anchor is None:
-            return None
-        front = next((f for f in r.est.values() if f is not e and hasattr(f, "prec")
-                      and np.allclose(f.c, e.anchor)), None)
-        return None if front is None else (front.prec, front.prec_yaw)
+        det = {"centre": m_c, "centroid": m_c, "normal": m_n, "trust": trust,
+               # the image's horizontal and vertical on the (upright) board
+               "axes": (np.array([m_n[1], -m_n[0], 0.0]), np.array([0.0, 0.0, -1.0]))}
+        seen = r.locate(det, None, None)
+        if seen is not None and not self.noise.fuse and all(trust):
+            e.c, e.n = m_c.copy(), m_n.copy()               # each detection replaces the estimate
+            seen = e.c.copy()
+        return seen
 
     # ------------------------------------------------------------------ observation
     def _obs(self, p, v, yaw) -> np.ndarray:
