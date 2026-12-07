@@ -1062,13 +1062,18 @@ CAM = {"lookat": np.array([2.3, 0.0, 0.7]), "distance": 5.5, "azimuth": -30.0, "
 
 def draw(env: P5CourseEnv, w: int, flight: Optional[_Flight] = None, mode: str = "human",
          width: int = 1280, height: int = 720, markers: Optional[list] = None,
-         lookat=None, distance: Optional[float] = None, paths: bool = True):
+         lookat=None, distance: Optional[float] = None, paths: bool = True,
+         time_s: Optional[float] = None, text: Optional[dict] = None):
     """Render world w (the viewer is created on the first call; overlays from the second).
     markers: extra overlays, each a dict of add_marker() arguments (type, pos, size, mat, rgba).
     lookat, distance: move the camera (e.g. to follow the drone); CAM's angles are kept.
-    paths: draw the reference path."""
+    paths: draw the reference path.
+    time_s: the run's time. sim.render() copies poses but not the clock, so without it
+    the viewer's "Step" stays at 0. text: {label: value} shown top right."""
     sim = env.sim
     env._sync()
+    if time_s is not None:
+        sim.mj_data.time = float(time_s)
     if sim.viewer is not None:
         viewer = sim.viewer._get_viewer(mode)
         if lookat is not None:
@@ -1078,6 +1083,9 @@ def draw(env: P5CourseEnv, w: int, flight: Optional[_Flight] = None, mode: str =
         _add_markers(viewer, env, w, flight, paths)
         for m in markers or ():
             viewer.add_marker(**m)
+        viewer._overlays.clear()                # the offscreen viewer never clears them itself
+        for label, value in (text or {}).items():
+            viewer.add_overlay(mujoco.mjtGridPos.mjGRID_TOPRIGHT, label, value)
     return sim.render(mode=mode, world=w, cam_config=CAM, width=width, height=height)
 
 

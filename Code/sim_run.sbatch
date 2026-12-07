@@ -28,7 +28,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # Stopping is a failure as costly as a crash: a stall (3 s without getting 0.3 m
 # closer to the next opening) or running out of time pays the crash penalty.
 # Arguments given to sbatch ("$@") come last and override any of these.
-REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3"
+REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty 0.0 --align_weight 0 --look_penalty -2 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3"
 STARTS=""
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
@@ -42,7 +42,9 @@ NOISE=""
 # away and seen obliquely, and are averaged (LayoutNoise), so nearer, squarer, more
 # looks give better estimates; --info_weight pays 200 per metre each frame's perception
 # brings the estimate of the window flown to closer to the truth (it replaces the
-# facing term, --align_weight 0).
+# facing term, --align_weight 0). It only pays once a window is in view, so --look_penalty
+# charges up to 2 a frame for pointing the camera away from the next window,
+# to its side or flying too far above or below it.
 SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"

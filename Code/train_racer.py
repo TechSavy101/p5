@@ -623,11 +623,17 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
                 rec.stop()
             over[w] = True
             result[w] = (info["points"][w], info["time_s"][w], bool(info["complete"][w]),
-                         bool(info["crashed"][w]), int(info["gates"][w]))
+                         bool(info["crashed"][w]), int(info["gates"][w]),
+                         int(info["n_detections"][w]), int(info["n_accepted"][w]))
         # a world that ends is reset onto a new layout in the same step: stop drawing it
         if (watch or video) and not over[view_world]:
             marks = perception_markers(env, view_world)
-            cam = {"paths": False}                      # no reference path: the policy has none
+            racer, t_run = env.racers[view_world], float(env.t[view_world])
+            cam = {"paths": False,                      # no reference path: the policy has none
+                   "time_s": t_run,
+                   "text": {"Time": "%.1f s" % t_run,
+                            "Detections": "%d" % racer.n_detections,
+                            "Accepted": "%d" % racer.n_accepted}}
             if follow:                                 # chase camera: CAM's angles, closer in
                 cam.update(lookat=np.asarray(env.sim.data.states.pos[view_world, 0], float),
                            distance=2.0)
@@ -648,9 +654,9 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
         rec.stop()
         rec.save(perception_dir)
     print("\n%s on %d fresh layouts:" % (path, worlds))
-    for w, (pts, t, comp, crash, g) in enumerate(result):
-        print("  world %2d: %3d / 100 points, %2d / 9 legs, %5.1f s  %s"
-              % (w, pts, g, t, "COMPLETE" if comp else ("CRASH" if crash else "timeout")))
+    for w, (pts, t, comp, crash, g, n_det, n_acc) in enumerate(result):
+        print("  world %2d: %3d / 100 points, %2d / 9 legs, %5.1f s, %3d detections (%d accepted)  %s"
+              % (w, pts, g, t, n_det, n_acc, "COMPLETE" if comp else ("CRASH" if crash else "timeout")))
     P = np.array([x[0] for x in result])
     C = np.array([x[2] for x in result])
     T = np.array([x[1] for x in result if x[2]])
@@ -772,6 +778,10 @@ def main(argv=None):
     ap.add_argument("--align_weight", type=float, default=RewardConfig.align_weight,
                     help="Per frame x cos(angle between the drone's forward axis and the next "
                          "window's ESTIMATED normal): + facing along it, - facing back (0: off).")
+    ap.add_argument("--look_penalty", type=float, default=RewardConfig.look_penalty,
+                    help="Per frame with the next opening's ESTIMATED centre straight behind (180 deg off "
+                         "the camera), or above or below its image; falling linearly to 0 at "
+                         "10 deg to the side and 5 deg in height (<= 0; 0: off).")
     ap.add_argument("--accel_penalty", type=float, default=RewardConfig.accel_penalty,
                     help="Per frame x |change in measured velocity / dt|^2 ((m/s^2)^2; ~13 at the "
                          "20 deg tilt limit): against jerky flight (<= 0; 0: off).")
@@ -847,7 +857,7 @@ def main(argv=None):
                                      close_call_penalty=a.close_call_penalty,
                                      close_call_padding_m=a.close_call_padding,
                                      slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
-                                     align_weight=a.align_weight,
+                                     align_weight=a.align_weight, look_penalty=a.look_penalty,
                                      accel_penalty=a.accel_penalty,
                                      action_rate_penalty=a.action_rate_penalty,
                                      stall_s=a.stall_s, stall_min_m=a.stall_min_m,

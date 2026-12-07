@@ -62,6 +62,10 @@ CROP_TOL_M = 0.02                       # ... and an axis whose centroid then mo
                                         # (at the board) is not trusted either
 
 
+HULL_CUT = 0.03                         # a hole meeting the hull's edge over more than this fraction of
+                                        # its bounding box's perimeter was cut by the hull, not the board
+
+
 # --------------------------------------------------------------------------- #
 # Camera geometry
 # --------------------------------------------------------------------------- #
@@ -253,8 +257,8 @@ class ApertureFinder:
             dark = imgops.open_mask(g < DARK_V, 1)
             behind |= dark
             board &= ~dark
-        holes = hull & ~board & behind & ok_plane
-        holes = imgops.open_mask(holes, 1)                      # remove specks and slivers
+        through = ~board & behind & ok_plane
+        holes = imgops.open_mask(hull & through, 1)             # remove specks and slivers
         nh, hl = imgops.label(holes)                            # one label per hole
         if nh == 0:
             return None
@@ -277,11 +281,29 @@ class ApertureFinder:
         if best is None:
             return None
         r_m, vy, ux, k, r_px = best
+        mask = hl == k
+        # A board lies all the way round its hole, so a whole hole never reaches the
+        # hull's edge. It does when a corner of the board is out of the image: the hull
+        # of what is left runs diagonally across the hole, which then looks like a
+        # smaller, uncut hole with its centre off towards the frame. Take everything
+        # seen through the board there instead: it runs on to the image's edge, and
+        # the clip test below then knows the hole is cut.
+        ys, xs = np.nonzero(mask)
+        perim = 2.0 * (xs.max() - xs.min() + ys.max() - ys.min() + 2)
+        if (imgops.dilate(mask, 1) & ~hull).sum() > HULL_CUT * perim:
+            _, tl = imgops.label(imgops.open_mask(through, 1))
+            ids = np.bincount(tl[mask], minlength=2)
+            ids[0] = 0
+            if ids.any():
+                mask = tl == int(np.argmax(ids))
+                dk = np.where(mask, imgops.distance(mask), 0.0)
+                vy, ux = divmod(int(np.argmax(dk)), w)
+                r_px = float(dk[vy, ux])
+                r_m = r_px * float(t_plane[vy, ux]) / f_sub
         if r_m < MIN_RADIUS_M:
             return None                                         # nothing the drone fits through
 
         # ---- 9. the opening's centre on the plane -------------------------------------
-        mask = hl == k
         # A racing window's hole is a square: its centroid is more stable than
         # the circle centre. For irregular holes the circle centre is the safe
         # point. Use the circle centre, moved to the centroid when the two agree

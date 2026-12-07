@@ -295,6 +295,8 @@ class FinalRacer(Policy):
         self.target = None          # your estimate of where that leg really is
         # ours
         self.est = {}               # leg index -> Estimate; made from the prior on first use
+        self.n_detections = 0       # this run's detections (frames an opening was found in) ...
+        self.n_accepted = 0         # ... and those locate() folded into an estimate
         self.prev_exit = None       # (point, direction) just past the window flown last:
                                     # the first waypoint of the next path, until passed
         self.hold = None            # where to hover while braking / done
@@ -437,6 +439,7 @@ class FinalRacer(Policy):
         # (perception.py, steps 1-9) and returns the centre and the normal.
         # Here the detection is checked against our estimate of this leg and
         # folded into it. Returns the updated centre, or None if rejected.
+        self.n_detections += 1
         e = self.estimate(self.leg)
         if e.frozen:
             return None
@@ -484,6 +487,7 @@ class FinalRacer(Policy):
             e.c = (1 - a) * e.c + a * cd
             e.n = horiz_unit((1 - a) * e.n + a * nd)
         e.hits += 1
+        self.n_accepted += 1
         return e.c.copy()
         ######## END TODO ########
 
@@ -833,8 +837,11 @@ class RLRacer(FinalRacer):
         yaw, t = float(state.yaw_rad), float(state.t_s)
 
         # 1. leg bookkeeping and mode, before perception (as in training)
-        mode_was = self.mode
+        mode_was, leg_was = self.mode, self.leg
         leg = self.ro.advance_legs(self, p)
+        if self.leg != leg_was:
+            self.log(state, "past %s: %d detections so far, %d accepted"
+                     % (self.race.legs[self.leg - 1].name, self.n_detections, self.n_accepted))
         if self.mode != mode_was:
             self.log(state, "%-8s -> %-8s (%s)" % (mode_was, self.mode, leg.name if leg else "-"))
 

@@ -46,8 +46,9 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
               world's TRUE layout plus noise (LayoutNoise). Each board gets one
               large random offset per episode (centre and yaw, shared by its
               front and back legs) and each update a little jitter on top. An
-              opening counts as seen when its true centre is in the camera's
-              field of view (level camera, the contract's FOV and aspect),
+              opening counts as seen when its WHOLE true hole is in the camera's
+              field of view (level camera, the contract's FOV and aspect;
+              _hole_in_view), as the finder needs to trust what it found,
               within NOISE_RANGE_M, ahead of its plane, and the racer would
               look (not frozen, farther than NO_DETECT_RANGE). Until a leg is
               first seen the racer keeps its prior (the training map), as in
@@ -160,6 +161,20 @@ train_racer.py logs per finished episode.
                 this frame's perception: locate()'s, or images="noise"'s)),
                 horizontal: +align_weight facing along it, -align_weight
                 facing back. 0 once the race is done.
+    look        every frame, look_penalty x how far the camera points off the next
+                opening, the ESTIMATED centre of the leg the racer flies to. Sideways:
+                the horizontal angle off the body's x axis, 0 within LOOK_FREE_DEG,
+                rising linearly to 1 at 180 deg (straight behind, as the next opening is
+                at the turnaround: every degree turned pays). Height: the angle above or below the
+                level camera, 0 within LOOK_FREE_UP_DEG, rising linearly to 1 where
+                the centre leaves the image's top or bottom (21 deg); the camera
+                cannot tilt, so the drone must fly at the opening's height. The two
+                combine as 1 - (1 - side)(1 - height): at most 1, and either still pays
+                while the other is large. Only where perception would look (not frozen, farther than
+                NO_DETECT_RANGE). A cost for looking away, not pay for looking, so
+                hovering in front of an opening earns nothing. (align asks for the
+                opening's DIRECTION, which a drone off to its side can match with the
+                opening out of view.)
     info        every frame, info_weight x how much this frame's perception brought the
                 ESTIMATE of the leg the racer flies to closer to the TRUE opening:
                 error = |centre error| + info_yaw_m_per_rad x facing error (rad).
@@ -226,7 +241,7 @@ REF_DIM = 1 + 3 + 3 * len(REF_AHEAD_M) + 2
 # critic_obs(): true velocity, the true layout, the next leg's true normal, the reference path
 PRIV_DIM = 3 + 5 * N_LEGS + 2 + REF_DIM
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
-REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "info", "close_call", "slow", "smooth",
+REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "look", "info", "close_call", "slow", "smooth",
                 "step", "crash", "finish", "stall", "timeout")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
@@ -242,6 +257,10 @@ START_TRIES = 50                # samples before falling back on the layout's st
 # gate back after it
 FOCUS_LEG_NAMES = ("window", "window_back", "gate_3_back")
 LOOK_BEYOND_M = 1.0             # face a point this far past the next window (flyby's rule)
+LOOK_FREE_DEG = 10.0            # look: this far off the opening is free (the unknown window is cut by
+                                # the image frame, and rejected, 15 deg off at 0.9 m)
+LOOK_FREE_UP_DEG = 5.0          # ... above or below it (the image is only 21 deg to its top and bottom)
+DRONE_RADIUS_M = 0.086          # the drone's collision sphere (crazyflow_env)
 SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop ticks every 6
 
 
@@ -255,7 +274,10 @@ class LayoutNoise:
         sd = (jitter + jitter_per_m x range) / max(cos(view angle to the board's normal), 0.3)
     With fuse, detections are averaged by inverse variance into the estimate (the
     first replaces the map's prior), so closer, squarer and more looks give a better
-    estimate, as FinalRacer.locate()'s blending does; without, each replaces it."""
+    estimate, as FinalRacer.locate()'s blending does; without, each replaces it.
+    However far or oblique the look, a measured centre stays in the hole: at most
+    (the hole's smaller side / 2 - DRONE_RADIUS_M) from the true one in the board's
+    plane, so the drone fits through at it. An average of such centres does too."""
     pos_m: float = 0.02             # per-episode offset of each board's centre, sd per horizontal axis
     z_m: float = 0.01               # ... vertical sd
     yaw_deg: float = 1.0            # ... of its facing, sd
@@ -380,6 +402,7 @@ class RewardConfig:
     action_rate_penalty: float = 0.0   # per frame x |a_t - a_t-1|^2 (the clipped network output)
     slow_speed_ms: float = 0.3      # measured speed under which the slow penalty applies (0: off)
     align_weight: float = 0.5       # per frame x cos(body x, the next leg's estimated normal)
+    look_penalty: float = 0.0       # per frame, camera fully off the next opening, sideways or in height (_look_away)
     stall_s: float = 3.0            # end the episode after this long without getting closer (0: off)
     stall_min_m: float = 0.10       # ... closer, by at least this, than its best to the next opening
     stall_penalty: float = 0.0      # paid when a stall ends the episode
@@ -563,6 +586,28 @@ class RaceVecEnv:
             if r.leg < len(r.race.legs):
                 nrm = race_obs.peek_estimate(r, r.leg).n      # never creates one
                 out[w] = (math.cos(yaw[w]) * nrm[0] + math.sin(yaw[w]) * nrm[1]) / max(math.hypot(nrm[0], nrm[1]), 1e-9)
+        return out
+
+    def _look_away(self, p, yaw) -> np.ndarray:
+        """(n,) how far each camera points off the ESTIMATED centre of the opening its racer
+        flies to, sideways and in height (see "look" in the module docstring): 0 when both
+        are within their free angles, at most 1; 0 where perception would not look
+        (_find_opening: frozen, near, the finish, done)."""
+        out = np.zeros(self.n)
+        up_full = math.degrees(math.atan(self.tan_y))       # the image's top and bottom edge
+        for w in range(self.n):
+            leg = self.racers[w].next_leg
+            if leg is None or leg.kind == "finish":
+                continue
+            e = race_obs.peek_estimate(self.racers[w], self.racers[w].leg)    # never creates one
+            if e.frozen or -e.along(p[w]) <= racer_mod.NO_DETECT_RANGE:
+                continue
+            d = e.c - p[w]
+            off = abs(racer_mod.wrap_pi(math.atan2(d[1], d[0]) - yaw[w]))
+            up = abs(math.atan2(d[2], math.hypot(d[0], d[1])))      # the camera is level
+            side = max((math.degrees(off) - LOOK_FREE_DEG) / (180.0 - LOOK_FREE_DEG), 0.0)
+            high = np.clip((math.degrees(up) - LOOK_FREE_UP_DEG) / (up_full - LOOK_FREE_UP_DEG), 0.0, 1.0)
+            out[w] = 1.0 - (1.0 - side) * (1.0 - high)
         return out
 
     def _states(self):
@@ -796,6 +841,28 @@ class RaceVecEnv:
             # -------------------------------------------------------------------
             self.seen[w] = seen is not None
 
+    def _hole_in_view(self, w, k, p, yaw) -> bool:
+        """Is the whole hole of world w's leg k inside the image (level camera at p, yaw)?
+        The TRUE hole's corners: the opening of a racing window, the bounding box of the
+        unknown window's hole (measured: 0.66 x 0.58 m, more than its 0.54 x 0.35 m opening)."""
+        name = self.true_legs[w][k].name.replace("_back", "")
+        lay = self.env.layouts[w]
+        board = self.env.boards.get(name) or self.env.variants[lay.variant]
+        o, R = lay.poses[board.name]
+        if board.holes:                                     # [0] is the flyable one (board frame: y left, z up)
+            hs = np.array([h for h in board.holes if h is board.holes[0] or
+                           (not board.measured and ce._overlaps(h, board.holes[0]))])   # + random lobes
+            (y0, z0), (y1, z1) = hs[:, :2].min(0), hs[:, 2:].max(0)
+        else:
+            (hw, hh), (_, oy, oz) = np.asarray(board.opening_wh) / 2.0, board.opening_offset
+            y0, z0, y1, z1 = oy - hw, oz - hh, oy + hw, oz + hh
+        q = np.array([(0.0, y, z) for y in (y0, y1) for z in (z0, z1)]) @ R.T + o - p
+        c, s = math.cos(yaw), math.sin(yaw)
+        fwd = c * q[:, 0] + s * q[:, 1]                     # depth along the optical axis
+        left = c * q[:, 1] - s * q[:, 0]
+        return bool(np.all((fwd > 1e-6) & (np.abs(left) <= fwd * self.tan_x)
+                           & (np.abs(q[:, 2]) <= fwd * self.tan_y)))
+
     def _noisy_estimate(self, w, r, p, yaw):
         """images="noise": if the racer would look and the opening is in view, fold a
         noisy measurement of the true opening into its estimate (LayoutNoise) and count
@@ -813,8 +880,8 @@ class RaceVecEnv:
         rng_ = c * d[0] + s * d[1]                          # depth along the optical axis
         if rng_ <= 1e-6 or rng_ > NOISE_RANGE_M:
             return None
-        if abs((-s * d[0] + c * d[1]) / rng_) > self.tan_x or abs(d[2] / rng_) > self.tan_y:
-            return None                                     # out of the field of view
+        if not self._hole_in_view(w, r.leg, p, yaw):
+            return None                                     # out of the field of view, or cut by its edge
         nz = self.noise
         dist = float(np.linalg.norm(d))
         dh = np.array([d[0], d[1], 0.0])
@@ -822,7 +889,12 @@ class RaceVecEnv:
         sd = (nz.jitter_m + nz.jitter_per_m * dist) / cos_v
         sd_yaw = math.radians(nz.jitter_yaw_deg + nz.jitter_yaw_per_m_deg * dist) / cos_v
         dc, dyaw = self.board_off[w][tl.name.replace("_back", "")]
-        m_c = tl.centre + dc + self.noise_rng.normal(0.0, sd, 3)
+        off = dc + self.noise_rng.normal(0.0, sd, 3)
+        along = (off @ n_t) * n_t
+        in_plane = off - along                              # sideways and up: kept in the hole
+        r_max = max(min(tl.width_m, tl.height_m) / 2.0 - DRONE_RADIUS_M, 0.0)
+        in_plane *= min(1.0, r_max / max(float(np.linalg.norm(in_plane)), 1e-9))
+        m_c = tl.centre + along + in_plane
         m_n = _turn(n_t, dyaw + self.noise_rng.normal(0.0, sd_yaw))
         w_c, w_y = 1.0 / sd ** 2, 1.0 / sd_yaw ** 2
         prec = self._precision(r, e) if nz.fuse else None
@@ -838,6 +910,8 @@ class RaceVecEnv:
             e.n = np.array([math.cos(h), math.sin(h), 0.0])
             e.prec, e.prec_yaw = P + w_c, Py + w_y
         e.hits += 1
+        r.n_detections += 1                                 # locate() counts them otherwise
+        r.n_accepted += 1
         return e.c.copy()
 
     @staticmethod
@@ -973,6 +1047,8 @@ class RaceVecEnv:
             T["info"] = rc.info_weight * (err0 - err1)
         # facing along the next window's ESTIMATED normal (after this frame's perception)
         T["align"] = np.where(terminated, 0.0, rc.align_weight * self._alignment(yaw))
+        if rc.look_penalty:                             # the camera off the next opening costs
+            T["look"] = np.where(terminated, 0.0, rc.look_penalty * self._look_away(p, yaw))
         terms = np.stack([T[k] for k in REWARD_TERMS], axis=1)
         reward = terms.sum(axis=1)
         self.ep_terms += terms
@@ -980,7 +1056,10 @@ class RaceVecEnv:
 
         info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
                     touched=touched, outside=outside, low=low, stalled=stalled, timed_out=out_of_time, clearance=self.clearance.copy(),
-                    detected=self.seen.copy())
+                    detected=self.seen.copy(),
+                    # the episode's detections so far (a world that ended is reset below)
+                    n_detections=np.array([r.n_detections for r in self.racers]),
+                    n_accepted=np.array([r.n_accepted for r in self.racers]))
         # each term's sum over the episode so far (read it for the worlds that ended: they
         # are reset below); summed over REWARD_TERMS it is the episode's return
         info["reward_terms"] = self.ep_terms.copy()

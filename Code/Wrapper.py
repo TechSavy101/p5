@@ -171,9 +171,11 @@ def fly(bundle, contract, renderer, policy, course, start_m, start_yaw_rad,
                 for e in r.events:
                     print("%6.2f s  %s" % (drone.t, e))
                 if rt.steps % 15 == 0 and not r.finished:
-                    print("%6.2f s  at (%.2f, %.2f, %.2f) m, yaw %4.0f deg, %s"
+                    n_det = getattr(policy, "n_detections", None)
+                    print("%6.2f s  at (%.2f, %.2f, %.2f) m, yaw %4.0f deg, %s%s"
                           % (drone.t, drone.p[0], drone.p[1], drone.p[2],
-                             math.degrees(drone.yaw), getattr(policy, "mode", "")))
+                             math.degrees(drone.yaw), getattr(policy, "mode", ""),
+                             "" if n_det is None else ", %d detections" % n_det))
             if r.finished:
                 break
             drone.step(r.command, dt)
@@ -303,6 +305,9 @@ def main(argv=None):
     finally:
         renderer.close()
     total, done = report(rt, log, spec)
+    n_det, n_acc = getattr(policy, "n_detections", None), getattr(policy, "n_accepted", None)
+    if n_det is not None:
+        print("  detections  : %d (%d accepted)" % (n_det, n_acc))
     print("  wall clock  : %.0f s" % (time.time() - t0))
 
     with open(a.log, "w") as fh:
@@ -311,6 +316,7 @@ def main(argv=None):
                    "legs_passed": rt.course.passed if rt.course else 0,
                    "stages_done": done, "points": total,
                    "time_s": log[-1]["t"] if log else 0.0,
+                   "detections": n_det, "detections_accepted": n_acc,
                    "ticks": log}, fh)
     print("wrote %s" % a.log)
     png = plot(log, spec, os.path.splitext(a.log)[0] + ".png")
