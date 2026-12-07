@@ -93,12 +93,11 @@ Training-only privileged inputs (an asymmetric actor-critic, as in "Learning to
 Fly in Seconds"): the value function is learned from the truth, the policy
 still acts on what it may know on race day.
     TRUE velocity (the simulator's), body frame / 1.5                   3
-    every leg of this world's TRUE layout, in race order (N_LEGS):
+    the next leg, as the actor sees it (racer.leg) but TRUE, not estimated:
               opening centre, body frame / 2 (clip +-2)                 3
               direction of flight through it, body frame (x, y)         2
-    the TRUE direction of flight through the leg the racer is flying    2
-              to now (racer.leg: the one the align reward scores),
-              body frame (x, y); zeros once the race is done
+              signed distance through its plane / 2 (clip +-2)          1
+              (zeros once the race is done)
     FinalRacer's reference trajectory (crazyflow_env.reference_paths: the
     spline through each TRUE opening's pre-point, centre and exit, outbound
     then the run back), at the drone's place on it (see below):
@@ -243,8 +242,8 @@ REF_ARC_COST = 0.1              # tie-break: per metre the match moves along the
 REF_MOVING_MS = 0.2             # moving faster than this (horizontal), the match must not
 REF_WRONG_WAY_COST = 0.3        # ... point against the motion (cost added where it does)
 REF_DIM = 1 + 3 + 3 * len(REF_AHEAD_M) + 2
-# critic_obs(): true velocity, the true layout, the next leg's true normal, the reference path
-PRIV_DIM = 3 + 5 * N_LEGS + 2 + REF_DIM
+# critic_obs(): true velocity, the next leg's true centre, normal and distance, the reference path
+PRIV_DIM = 3 + 6 + REF_DIM
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "look", "info", "close_call", "slow", "smooth",
                 "step", "crash", "finish", "stall", "timeout")
@@ -562,21 +561,17 @@ class RaceVecEnv:
         def body(x):                                                # (n, ..., 3) world -> body
             return np.stack([c * x[..., 0] + s * x[..., 1], -s * x[..., 0] + c * x[..., 1], x[..., 2]], -1)
 
-        cen = np.stack([[l.centre for l in self.true_legs[w]] for w in range(self.n)])   # (n, L, 3)
-        nor = np.stack([[l.normal for l in self.true_legs[w]] for w in range(self.n)])
-        cs, ss = c[:, None], s[:, None]
-        rel = cen - p[:, None, :]
-        rel_b = np.stack([cs * rel[..., 0] + ss * rel[..., 1], -ss * rel[..., 0] + cs * rel[..., 1], rel[..., 2]], -1)
-        nor_b = np.stack([cs * nor[..., 0] + ss * nor[..., 1], -ss * nor[..., 0] + cs * nor[..., 1]], -1)
-        # the leg the racer flies to now (the one the align reward scores): its TRUE normal
-        nxt = np.zeros((self.n, 2))
+        # the leg the racer flies to now, as in build_obs() but the TRUE opening
+        nxt = np.zeros((self.n, 6))
         for w in range(self.n):
             k = self.racers[w].leg
             if k < len(self.true_legs[w]):
-                nxt[w] = nor_b[w, k]
-        out = np.concatenate([body(vel) / 1.5,
-                              np.concatenate([np.clip(rel_b / 2.0, -2, 2), nor_b], -1).reshape(self.n, -1),
-                              nxt, self._ref_features(p, yaw)], 1)
+                tl = self.true_legs[w][k]
+                d, nrm = tl.centre - p[w], racer_mod.horiz_unit(tl.normal)
+                nxt[w, :3] = np.clip(np.array([c[w] * d[0] + s[w] * d[1], -s[w] * d[0] + c[w] * d[1], d[2]]) / 2.0, -2, 2)
+                nxt[w, 3:5] = c[w] * nrm[0] + s[w] * nrm[1], -s[w] * nrm[0] + c[w] * nrm[1]
+                nxt[w, 5] = np.clip(-d @ nrm / 2.0, -2, 2)
+        out = np.concatenate([body(vel) / 1.5, nxt, self._ref_features(p, yaw)], 1)
         return out.astype(np.float32)
 
     def _ref_features(self, p, yaw) -> np.ndarray:
@@ -697,7 +692,7 @@ class RaceVecEnv:
                         math.radians(self.noise_rng.normal(0.0, nz.yaw_deg)))
                     for l in self.true_legs[w] if l.kind != "finish"}
             if len(self.true_legs[w]) != N_LEGS:
-                raise ValueError("world %d has %d legs, PRIV_DIM assumes %d" % (w, len(self.true_legs[w]), N_LEGS))
+                raise ValueError("world %d has %d legs, N_LEGS says %d" % (w, len(self.true_legs[w]), N_LEGS))
             gates = spec["gates"]
             if self.rcfg.finish_at_last_board and self.true_legs[w][-1].kind == "finish":
                 gates = gates[:-1]                         # complete past the last board

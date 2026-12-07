@@ -37,7 +37,7 @@ PPO, plainly (Schulman et al. 2017):
   * Gaussian policy with a state-independent log-std; separate actor and critic
     MLPs (tanh);
   * an asymmetric critic: it sees the actor's observation plus RaceVecEnv.critic_obs(),
-    the TRUE velocity and the world's TRUE layout (training only; the exported
+    the TRUE velocity, next opening and reference path (training only; the exported
     policy is the actor, which never sees them). Each input has its own running
     normalisation;
   * GAE(lambda), clipped surrogate, value loss, a little entropy;
