@@ -56,8 +56,8 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
               locate() then accepts or rejects it and blends it in. Until a leg is
               first seen the racer keeps its prior (the training map), as in
               flight. Seen frames count as hits, so locked / frozen / seen mean
-              what they do on race day. MJX is skipped entirely (contacts come
-              from the boxes, _touching()): ~40x an "mjx" step's speed. Train
+              what they do on race day. MJX is skipped entirely (crashes come
+              from the boxes, _gaps(), in every mode): ~40x an "mjx" step's speed. Train
               on it, evaluate on "mjx" or "splat".
    The result is the racer's estimate of
    each window, the world points locate() folds in, and that is what the
@@ -137,17 +137,20 @@ train_racer.py logs per finished episode.
                 on the next one: the jump between the two is not charged.
     crash       crash_penalty (-50, half a gate's bonus), and the
                 episode ends. A crash is:
-                  * touching a board or its stand (MuJoCo contact);
+                  * the drone's CENTRE within crash_clearance_m of a board or
+                    stand surface, anywhere on the straight line it flew this
+                    frame: Wrapper.py's rule (splat_hitl's CollisionMonitor,
+                    --clearance-m, 0.05 there), on the TRUE geometry, openings cut out;
                   * leaving the flight box, which the real geofence answers by
                     landing the drone;
                   * dropping under 0.10 m.
     miss        miss_penalty for crossing a window's plane outside its
                 opening. GateCourse calls this MISSED; scoring goes on.
-    close call  every frame the drone's collision sphere comes within
-                close_call_padding_m of a board or stand surface (the TRUE
-                geometry, exact sphere-to-box gap d, the one a contact is
-                d < 0): close_call_penalty x (1 - d / padding), 0 at the
-                padding boundary, the full penalty at contact.
+    close call  every frame the drone comes within close_call_padding_m of that
+                crash boundary (d: the gap left to it, so d < 0 is the crash and
+                the boundary itself is crash_clearance_m off the surface):
+                close_call_penalty x (1 - d / padding), 0 at the padding's outer
+                edge, the full penalty at the crash boundary.
     smooth      every frame, against jerky flight (both weights <= 0, 0: off):
                   accel_penalty x |dv / dt|^2, dv the change in MEASURED velocity
                   over the frame (m/s^2, so ~13 at the 20 deg tilt limit), plus
@@ -265,6 +268,7 @@ LOOK_BEYOND_M = 1.0             # face a point this far past the next window (fl
 LOOK_EDGE_COST = 0.6            # look: the sideways cost with the opening at the image's side edge; the
                                 # rest is spread over the turn from there to straight behind
 DRONE_RADIUS_M = 0.086          # the drone's collision sphere (crazyflow_env)
+SWEEP_STEP_M = 0.02             # spacing of the crash test's points along a frame's flight
 SIM_FREQ = 600                  # 40 physics steps per P5 frame; the hover loop ticks every 6
 
 
@@ -296,7 +300,7 @@ class LayoutNoise:
 def world_boxes(env, w):
     """World w's boards and stands as world-frame boxes: centres (K, 3), rotations
     (K, 3, 3), half sizes (K, 3), the board each belongs to (K,). Ground truth: reward,
-    contacts and images="noise"'s occlusion only."""
+    crashes and images="noise"'s occlusion only."""
     cs, Rs, hss, owner = [], [], [], []
     for name, (o, R) in env.layouts[w].poses.items():
         board = env.boards[name]
@@ -332,11 +336,12 @@ def _poly_area_centroid(q):
 
 
 def box_clearance(p, cs, Rs, hss) -> float:
-    """Distance from point p to the nearest box surface (negative inside one)."""
-    local = np.einsum("kji,kj->ki", Rs, np.asarray(p, float) - cs)    # R^T (p - c), each box's frame
-    q = np.abs(local) - hss
-    outside = np.linalg.norm(np.maximum(q, 0.0), axis=1)
-    inside = np.minimum(q.max(axis=1), 0.0)
+    """Distance from point p (3,), or the nearest of points p (M, 3), to the nearest box
+    surface (negative inside one)."""
+    d = np.atleast_2d(np.asarray(p, float))[:, None, :] - cs[None]    # (M, K, 3)
+    q = np.abs(np.einsum("kji,mkj->mki", Rs, d)) - hss                # R^T (p - c), each box's frame
+    outside = np.linalg.norm(np.maximum(q, 0.0), axis=2)
+    inside = np.minimum(q.max(axis=2), 0.0)
     return float(np.min(outside + inside))
 
 
@@ -426,8 +431,9 @@ class RewardConfig:
     finish_bonus: float = 100.0     # x (1 - t / max_time_s) on finishing
     finish_bonus_min: float = 0.0   # ... but never less than this, however slow the finish
     step_penalty: float = -1     # per 66.7 ms frame
-    close_call_penalty: float = -2.0   # per frame at contact; 0 at close_call_padding_m
-    close_call_padding_m: float = 0.06  # collision sphere -> nearest board/stand surface (a centred pass: gates 0.149, window 0.099)
+    crash_clearance_m: float = 0.06     # drone centre -> board/stand surface: nearer is a crash (Wrapper.py's --clearance-m is 0.05)
+    close_call_penalty: float = -2.0    # per frame at the crash boundary; 0 at close_call_padding_m
+    close_call_padding_m: float = 0.06  # measured from the crash boundary, so from crash_clearance_m off the surface
     slow_penalty: float = -0.5      # per frame when stopped; 0 at slow_speed_ms
     accel_penalty: float = 0.0      # per frame x |change in measured velocity / dt|^2 ((m/s^2)^2)
     action_rate_penalty: float = 0.0   # per frame x |a_t - a_t-1|^2 (the clipped network output)
@@ -496,24 +502,14 @@ class RaceVecEnv:
         # one FinalRacer per world, used for its perception only (see the module docstring)
         self.racers = [racer_mod.FinalRacer(record_fpv=False, verbose=False) for _ in range(self.n)]
         self.map_priors = [dict(r.priors) for r in self.racers]     # each racer's unmirrored map
-        # the drone's collision shape (its one colliding geom: a sphere), for contacts
-        # without MJX in images="noise"
-        mj = self.sim.mj_model
-        b = mj.body("drone:0").id
-        g = next(g for g in range(mj.body_geomadr[b], mj.body_geomadr[b] + mj.body_geomnum[b])
-                 if mj.geom_contype[g] or mj.geom_conaffinity[g])
-        self.drone_r = float(mj.geom_size[g][0])
-        self.drone_off = np.array(mj.geom_pos[g], float)        # body frame
         self.noise = noise if images == "noise" else None
         self.noise_rng = np.random.default_rng(seed + 104729)
         self.board_off: List[Dict[str, tuple]] = [{} for _ in range(self.n)]   # board -> (dc, dyaw)
         self.tan_x = math.tan(math.radians(racer_mod.FOV_X_DEG) / 2)
         self.tan_y = self.tan_x * NOISE_ASPECT
         if self.noise is not None:
-            # no images and no MJX contacts: the boards need not exist in MJX at all.
-            # Touching a board is the drone's sphere reaching one of the layout's boxes
-            # (_touching), the same test MJX's sphere-box collision makes (checked: the
-            # same contacts on 9600 frames of random flight)
+            # no images, and crashes never use MJX (_gaps): the boards need not exist in
+            # MJX at all
             self.env.mjx_boards = False
         self.true_legs: List[Optional[list]] = [None] * self.n     # this world's legs (reward, critic)
         self.history = race_obs.ActionHistory(self.n)              # the last actions, in the obs
@@ -529,10 +525,10 @@ class RaceVecEnv:
         self.ref: List[Optional[RefTrack]] = [None] * self.n   # reference trajectory (critic)
         self.ref_j = np.zeros(self.n, int)          # the drone's sample on it
         # every world's solid boxes (plates + stands) in world coordinates, for the
-        # close-call penalty (and images="noise"'s contacts): centres (K, 3),
+        # crashes and the close-call penalty: centres (K, 3),
         # rotations (K, 3, 3), half sizes (K, 3)
         self.obstacles: List[Optional[tuple]] = [None] * self.n
-        self.clearance = np.full(self.n, np.inf)    # collision sphere -> nearest box surface (<0: contact)
+        self.clearance = np.full(self.n, np.inf)    # the drone -> its crash boundary (<0: crashed)
         # velocity as splat_hitl's runtime measures it: the change in position over
         # the last frame, zero on a run's first frame (not crazyflow's true velocity)
         self.vel = np.zeros((self.n, 3))
@@ -550,6 +546,12 @@ class RaceVecEnv:
             from splat_worlds import SplatWorlds
             self.splat = SplatWorlds(self.env, backend=splat_backend, contract=contract)
         self.render_s = 0.0                         # time spent making images, for logs
+
+    def set_perturb(self, perturb: PerturbConfig):
+        """How different the layouts drawn from now on are (each world's at its next reset).
+        dz_m and the unknown window's holes must stay within what the env was built with:
+        its boards and stands are made once."""
+        self.env.cfg = perturb
 
     # ------------------------------------------------------------------ state
     def critic_obs(self) -> np.ndarray:
@@ -725,7 +727,7 @@ class RaceVecEnv:
             self.best_d[w] = self.dist[w]
             self.best_t[w] = 0.0
             self.obstacles[w] = self._world_boxes(w)
-            self.clearance[w] = self._gaps(p)[w]
+            self.clearance[w] = self._clearance(w, p[w]) - self.rcfg.crash_clearance_m
             self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
             self.last_cmd[w] = (0.0, 0.0, 0.0, p[w, 2])
         self.plant.reset(mask)
@@ -796,26 +798,30 @@ class RaceVecEnv:
     # ------------------------------------------------------------------ obstacles (reward only)
     def _world_boxes(self, w):
         """World w's boards and stands as world-frame boxes (centres, rotations, half sizes,
-        owner). Ground truth: for the close-call reward and the perception model's
+        owner). Ground truth: for crashes, the close-call reward and the perception model's
         occlusion test only, never an input."""
         return world_boxes(self.env, w)
 
-    def _gaps(self, p) -> np.ndarray:
-        """(n,) the gap from each drone's collision sphere to the nearest board or stand
-        box of its world (m; negative: they overlap, a contact). Worlds without boxes
-        yet: inf."""
-        R = Rotation.from_quat(np.asarray(self.sim.data.states.quat[:, 0])).as_matrix()
-        centre = p + R @ self.drone_off
-        return np.array([self._clearance(w, centre[w]) - self.drone_r
-                         if self.obstacles[w] is not None else np.inf for w in range(self.n)])
-
-    def _touching(self, p) -> np.ndarray:
-        """(n,) bool: the drone's collision sphere overlaps a board or stand box of its
-        world (images="noise"; MJX's own contacts otherwise)."""
-        return self._gaps(p) < 0.0
+    def _gaps(self, p0, p) -> np.ndarray:
+        """(n,) how far each drone stayed from its crash boundary (m; negative: it crashed):
+        the closest its centre came to a board or stand box of its world on the straight
+        line p0 -> p, less crash_clearance_m. Swept, as Wrapper.py's CollisionMonitor is,
+        so a fast drone cannot skip past an edge between two frames. Where the whole line
+        is sure to be clear of the close-call padding, only p is measured."""
+        rc = self.rcfg
+        out = np.empty(self.n)
+        for w in range(self.n):
+            d = self._clearance(w, p[w])
+            length = float(np.linalg.norm(p[w] - p0[w]))
+            if d - length < rc.crash_clearance_m + rc.close_call_padding_m:
+                m = max(1, int(math.ceil(length / SWEEP_STEP_M)))
+                d = self._clearance(w, p0[w] + np.linspace(0.0, 1.0, m + 1)[:, None] * (p[w] - p0[w]))
+            out[w] = d - rc.crash_clearance_m
+        return out
 
     def _clearance(self, w, p):
-        """Distance from point p to the nearest of world w's boxes (negative inside one)."""
+        """Distance from point p (or the nearest of several, (M, 3)) to the nearest of world w's
+        boxes (negative inside one)."""
         return box_clearance(p, *self.obstacles[w][:3])
 
     # ------------------------------------------------------------------ perception (FinalRacer)
@@ -1050,15 +1056,14 @@ class RaceVecEnv:
         self.env._mark_unsynced()
         self.t += self.dt
         if self.noise is None:
-            self.env._sync()                            # MJX: contacts and the depth render
+            self.env._sync()                            # MJX: the depth render
         p, _, yaw = self._states()
         self.vel = (p - p0) / self.dt                   # measured, as the runtime does
         v = self.vel.copy()
 
         # 3. crashes and scoring
-        gaps = self._gaps(p)                            # sphere -> nearest box (close call)
-        touched = (gaps < 0.0 if self.noise is not None
-                   else np.asarray(self.sim.contacts("drone:0")).any(axis=-1))
+        gaps = self._gaps(p0, p)                        # left to the crash boundary, over the frame
+        touched = gaps < 0.0                            # Wrapper.py's virtual collision
         outside = np.any(p < ce.BOX_MIN, axis=1) | np.any(p > ce.BOX_MAX, axis=1)
         low = p[:, 2] < floor + 0.10
         crashed = touched | outside | low

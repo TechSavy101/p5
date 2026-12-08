@@ -119,6 +119,11 @@ class PPOConfig:
     align_weight_start: Optional[float] = None
     close_call_penalty_start: Optional[float] = None
     reward_ramp_steps: int = 0              # 0: half of total_steps
+    # course randomness schedule: the share of PerturbConfig's randomness (shifts, turns and
+    # the chance of a mirrored course) the courses start with, 0: exactly the layout Wrapper.py
+    # flies; it grows linearly to all of it by randomness_ramp_steps env steps (None: always all)
+    randomness_start: Optional[float] = None
+    randomness_ramp_steps: int = 0          # 0: half of total_steps
     log_std_decay_steps: int = 0            # ... over this many env steps, then held (0: total_steps)
     seed: int = 0
     max_time_s: float = 20.0
@@ -394,6 +399,23 @@ def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int, progress: 
     return dc_replace(final, **{k: v0 + f[k] * (getattr(final, k) - v0) for k, v0 in sched.items()})
 
 
+def randomness(cfg: PPOConfig, steps: int) -> float:
+    """The share (0-1) of the full course randomness after `steps` env steps: linear from
+    cfg.randomness_start to 1 at cfg.randomness_ramp_steps (half of cfg.total_steps when
+    0), then held; 1 when not scheduled."""
+    if cfg.randomness_start is None:
+        return 1.0
+    span = cfg.randomness_ramp_steps if cfg.randomness_ramp_steps > 0 else cfg.total_steps // 2
+    return cfg.randomness_start + (1.0 - cfg.randomness_start) * min(1.0, steps / max(span, 1))
+
+
+def scaled_perturb(full: PerturbConfig, f: float) -> PerturbConfig:
+    """`full` with every bound on the layouts' randomness, and the share of mirrored
+    courses, multiplied by f (0: the training layout, 1: full)."""
+    return dc_replace(full, **{k: f * getattr(full, k) for k in (
+        "shift_m", "dz_m", "yaw_deg", "tilt_deg", "mirror_prob", "start_jitter_m", "start_yaw_deg")})
+
+
 def random_start_prob(cfg: PPOConfig, steps: int) -> float:
     """The fraction of episodes that start randomly after `steps` env steps:
     cfg.random_start_prob, falling linearly to cfg.random_start_min_prob at
@@ -415,7 +437,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
         done_steps = int(d.get("steps", 0))
         progress = float(d.get("course_progress", 0.0))
         print("resumed %s at %d steps" % (resume, done_steps))
-    env = make_env(cfg, perturb, reward)
+    env = make_env(cfg, perturb, reward)            # built for the full randomness ...
+    env.set_perturb(scaled_perturb(perturb, randomness(cfg, done_steps)))   # ... its first courses have this much
     print(env.splat.describe() if env.splat is not None
           else "no images: true layout + noise %s" % (env.noise,) if env.noise is not None
           else "mjx images: depth only, %d px wide" % cfg.depth_width)
@@ -460,6 +483,9 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             t0 = time.time()
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 env.random_start_prob = random_start_prob(cfg, done_steps)
+            rand = randomness(cfg, done_steps)          # how random this rollout's new courses are
+            if cfg.randomness_start is not None:
+                env.set_perturb(scaled_perturb(perturb, rand))
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
             if sched:                                   # this rollout's reward weights
@@ -531,6 +557,10 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 print("          random starts now %.1f%%" % (100 * env.random_start_prob))
+            if cfg.randomness_start is not None:
+                c = env.env.cfg
+                print("          course randomness now %.1f%%: shift %.3f m, dz %.3f m, yaw %.1f deg, mirrored %.1f%%"
+                      % (100 * rand, c.shift_m, c.dz_m, c.yaw_deg, 100 * c.mirror_prob))
             if sched:
                 print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched)
                       + ("  (best course progress %.0f%%)" % (100 * progress) if "crash_penalty" in sched else ""))
@@ -541,8 +571,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             if recent:
                 key = (R.mean() if best_by == "return"
                        else P.mean() - (0.01 * ft.mean() if len(ft) else 1.0))
-                if key > best:
-                    best = key
+                if key > best or rand < 1.0:            # courses still getting harder: scores do not
+                    best = key if rand >= 1.0 else -np.inf   # compare yet, so best.pkl is just the latest
                     agent.save(os.path.join(run_dir, "best.pkl"), {"steps": done_steps, "course_progress": progress})
     finally:
         fh.close()
@@ -781,6 +811,13 @@ def main(argv=None):
     ap.add_argument("--reward_ramp_steps", type=float, default=0,
                     help="env steps over which the --*_start terms reach their values "
                          "(default 0: half of --steps), then hold")
+    ap.add_argument("--randomness_start", type=float, default=None,
+                    help="schedule the course randomness: start with this share (0-1) of --shift, --yaw, "
+                         "--dz and --mirror_prob (0: the layout Wrapper.py flies) and grow linearly "
+                         "to all of it by --randomness_ramp_steps (default: all of it throughout)")
+    ap.add_argument("--randomness_ramp_steps", type=float, default=0,
+                    help="with --randomness_start: env steps to the full randomness "
+                         "(default 0: half of --steps), then hold")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
@@ -833,10 +870,13 @@ def main(argv=None):
                          "max(this, --finish_bonus x (1 - t / max_time)).")
     ap.add_argument("--step_penalty", type=float, default=-.1, help = "Penalty weight for each step.")
     ap.add_argument("--close_call_penalty", type=float, default=0,
-                    help="Per-step penalty at board contact, ramping linearly to 0 at the padding.")
+                    help="Per-step penalty at the crash boundary (--crash_clearance), ramping linearly to 0 at the padding.")
     ap.add_argument("--close_call_padding", type=float, default=RewardConfig.close_call_padding_m,
-                    help="Gap (m) between the drone's collision sphere and a board/stand surface "
+                    help="Distance (m) outside the crash boundary (--crash_clearance) "
                          "where the close-call penalty starts (0: off).")
+    ap.add_argument("--crash_clearance", type=float, default=RewardConfig.crash_clearance_m,
+                    help="Drone centre within this (m) of a board/stand surface is a crash "
+                         "(Wrapper.py's --clearance-m).")
     ap.add_argument("--slow_penalty", type=float, default=-0.5,
                     help="Per-step penalty when stopped, ramping linearly to 0 at --slow_speed.")
     ap.add_argument("--align_weight", type=float, default=RewardConfig.align_weight,
@@ -899,6 +939,8 @@ def main(argv=None):
                     align_weight_start=a.align_weight_start,
                     close_call_penalty_start=a.close_call_penalty_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
+                    randomness_start=a.randomness_start,
+                    randomness_ramp_steps=int(a.randomness_ramp_steps),
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
                     noise_jitter_per_m=a.noise_jitter_per_m, noise_jitter_yaw_per_m_deg=a.noise_jitter_yaw_per_m,
@@ -906,6 +948,8 @@ def main(argv=None):
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole,
                             mirror_prob=a.mirror_prob)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
+    if a.randomness_start is not None and not 0.0 <= a.randomness_start <= 1.0:
+        ap.error("--randomness_start is a share, 0 to 1")
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
     if cfg.random_start:
@@ -924,6 +968,7 @@ def main(argv=None):
                                      miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, finish_bonus_min=a.finish_bonus_min, step_penalty = a.step_penalty,
                                      close_call_penalty=a.close_call_penalty,
                                      close_call_padding_m=a.close_call_padding,
+                                     crash_clearance_m=a.crash_clearance,
                                      slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
                                      align_weight=a.align_weight, look_penalty=a.look_penalty,
                                      accel_penalty=a.accel_penalty,
