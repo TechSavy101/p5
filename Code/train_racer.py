@@ -123,6 +123,9 @@ class PPOConfig:
     curriculum_start: Optional[float] = None
     curriculum_stages: int = 20
     curriculum_pass: float = 1.0            # the share of the drones that must have (1: every one)
+    # crash_penalty follows the curriculum, not env steps: from crash_penalty_start as a stage
+    # begins to crash_penalty as its drones get through, then back for the next stage
+    crash_within_curriculum: bool = False
     log_std_decay_steps: int = 0            # ... over this many env steps, then held (0: total_steps)
     seed: int = 0
     max_time_s: float = 20.0
@@ -376,17 +379,20 @@ def reward_schedule(cfg: PPOConfig) -> dict:
             if getattr(cfg, k + "_start") is not None}
 
 
-def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int) -> RewardConfig:
+def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int,
+                     stage_progress: float = 0.0) -> RewardConfig:
     """The reward after `steps` env steps: each scheduled term linear from its start value
     to its value in `final` over cfg.reward_ramp_steps (cfg.total_steps when 0), then held;
-    every other term as in `final`."""
+    every other term as in `final`. With cfg.crash_within_curriculum, crash_penalty ignores
+    steps: it is linear in `stage_progress` (Curriculum.progress)."""
     sched = reward_schedule(cfg)
     if not sched:
         print(f"Returning final state for config-> {final}")
         return final
     span = cfg.reward_ramp_steps if cfg.reward_ramp_steps > 0 else cfg.total_steps
-    f = min(1.0, steps / max(span, 1))
-    return dc_replace(final, **{k: v0 + f * (getattr(final, k) - v0) for k, v0 in sched.items()})
+    f_steps = min(1.0, steps / max(span, 1))
+    f = {k: stage_progress if k == "crash_penalty" and cfg.crash_within_curriculum else f_steps for k in sched}
+    return dc_replace(final, **{k: v0 + f[k] * (getattr(final, k) - v0) for k, v0 in sched.items()})
 
 
 class Curriculum:
@@ -401,6 +407,8 @@ class Curriculum:
         self.stage = 0                                  # counts the raises
         self.flying = np.zeros(cfg.worlds, int)         # the stage each drone's course was drawn at
         self.passed = np.zeros(cfg.worlds, bool)
+        self.progress = 0.0                             # through this stage, 0-1: the most drones that have
+                                                        # passed it at once, of those needed to go up
 
     def ended(self, w: int, whole: bool, complete: bool):
         """Drone w's episode ended; its next course is drawn at the current stage."""
@@ -410,13 +418,16 @@ class Curriculum:
 
     def update(self) -> bool:
         """After a rollout: go up a stage if enough drones have passed this one."""
-        if self.difficulty >= 1.0 or self.passed.mean() < self.cfg.curriculum_pass:
+        share = self.passed.mean()
+        self.progress = max(self.progress, min(1.0, share / self.cfg.curriculum_pass))
+        if self.difficulty >= 1.0 or share < self.cfg.curriculum_pass:
             return False
         self.difficulty = min(1.0, self.difficulty + 1.0 / self.cfg.curriculum_stages)
         if self.difficulty > 1.0 - 1e-9:
             self.difficulty = 1.0
         self.stage += 1
         self.passed[:] = False
+        self.progress = 0.0
         return True
 
 
@@ -502,7 +513,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
             if sched:                                   # this rollout's reward weights
-                env.rcfg = scheduled_reward(cfg, reward, done_steps)
+                env.rcfg = scheduled_reward(cfg, reward, done_steps, cur.progress if cur else 0.0)
             buf = {k: np.zeros((T, N) + s, np.float32) for k, s in
                    (("obs", (OBS_DIM,)), ("priv", (PRIV_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
                     ("rew", ()), ("done", ()))}
@@ -827,6 +838,10 @@ def main(argv=None):
     ap.add_argument("--curriculum_pass", type=float, default=PPOConfig.curriculum_pass,
                     help="with --curriculum_start: the share (0-1) of the drones whose latest whole-course "
                          "flight at this stage must have finished to go up one (1: every drone)")
+    ap.add_argument("--crash_within_curriculum", action="store_true",
+                    help="with --curriculum_start and --crash_penalty_start: at each stage the crash penalty "
+                         "goes from --crash_penalty_start to --crash_penalty as more drones get through "
+                         "it (the most so far), then starts over at the next (default: by steps)")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
@@ -948,7 +963,7 @@ def main(argv=None):
                     close_call_penalty_start=a.close_call_penalty_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
                     curriculum_start=a.curriculum_start, curriculum_stages=a.curriculum_stages,
-                    curriculum_pass=a.curriculum_pass,
+                    curriculum_pass=a.curriculum_pass, crash_within_curriculum=a.crash_within_curriculum,
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
                     noise_jitter_per_m=a.noise_jitter_per_m, noise_jitter_yaw_per_m_deg=a.noise_jitter_yaw_per_m,
@@ -958,6 +973,8 @@ def main(argv=None):
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     if a.curriculum_start is not None and not 0.0 <= a.curriculum_start <= 1.0:
         ap.error("--curriculum_start goes from 0 to 1")
+    if a.crash_within_curriculum and (a.curriculum_start is None or a.crash_penalty_start is None):
+        ap.error("--crash_within_curriculum needs --curriculum_start and --crash_penalty_start")
     if a.curriculum_stages < 1 or not 0.0 < a.curriculum_pass <= 1.0:
         ap.error("--curriculum_stages is at least 1, --curriculum_pass over 0 and at most 1")
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
