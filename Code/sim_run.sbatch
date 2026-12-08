@@ -35,9 +35,7 @@ STARTS="--random_start --random_start_min_prob 0 --random_start_prob 1.00"
 NOISE=""
 # Reward schedule: over the whole run (--reward_ramp_steps, 0: total steps) each term
 # below moves linearly from its _start value to the value in REWARD: jerk penalties
-# 0 -> full (learn to pass the gates first, then fly smoothly). The crash penalty goes
-# -50 -> -300 with how much of the course the drone flies instead of with steps: full
-# once it passes 80% of the legs (--crash_penalty_full_at; best over 200 episodes so far).
+# 0 -> full (learn to pass the gates first, then fly smoothly), the crash penalty -50 -> -300.
 # best.pkl is then chosen by race points, not return. The close-call penalty goes 0 -> full.
 # Course randomness (--shift, --yaw, --dz and --mirror_prob, the share of mirrored courses)
 # grows from none, the layout Wrapper.py flies, to full over the first half of the run
