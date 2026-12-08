@@ -663,7 +663,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
              perception_dir=None):
     """Fly one episode on each of `worlds` fresh layouts with the mean action; print the
     race result per world as Wrapper.py would. video: save world view_world's flight
-    (offscreen, 15 fps) to this path, .gif, or .mp4 if imageio-ffmpeg is installed.
+    (offscreen, 15 fps) to this path, .gif, or .mp4 if imageio-ffmpeg is installed; with
+    splat images, beside the drone's own splat camera and what it detected (splat_view).
     watch / video draw perception's estimates (perception_markers); follow: a chase
     camera on the drone instead of the whole course. The overlay counts the gates passed;
     when the world ends, its last frame stays up with the outcome. perception_dir: record every depth
@@ -687,6 +688,15 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     env = make_env(cfg, PerturbConfig(), RewardConfig(stall_s=0.0))   # the real race: no stall stop
     print("images: %s" % (env.splat.describe() if env.splat is not None
                           else "noise" if env.noise is not None else "mjx"))
+    view = view_img = None
+    if video and env.splat is not None:         # the drone's camera beside the chase view
+        from splat_view import SplatView
+        view = SplatView(env, view_world)
+        video_wh = (640, 400)                   # smaller: the two make a wide video
+
+    def beside(img):
+        """A drawn frame, with the drone's camera (if any) on its left."""
+        return np.asarray(img) if view_img is None else np.hstack([view_img, np.asarray(img)])
     obs = env.reset()
     over = np.zeros(worlds, bool)
     result = [None] * worlds
@@ -710,6 +720,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
         step_i += 1
         if rec is not None:
             rec.step_i = step_i
+        if view is not None:
+            view.begin_step()
         obs, r, term, trunc, info = env.step(a)
         for w in np.flatnonzero((term | trunc) & ~over):
             if rec is not None and w == view_world:
@@ -726,7 +738,7 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
                 end_text = overlay(t_end, g, "FINISHED" if comp else "CRASHED" if crash else "TIMED OUT",
                                    n_det, n_acc)
                 if video and frames:                    # hold the outcome for 2 s
-                    frames += [np.asarray(ce.redraw(env.env, "rgb_array", end_text))] * 30
+                    frames += [beside(ce.redraw(env.env, "rgb_array", end_text))] * 30
         # a world that ends is reset onto a new layout in the same step: stop drawing it
         if (watch or video) and not over[view_world]:
             marks = perception_markers(env, view_world)
@@ -741,9 +753,11 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
             if watch:
                 ce.draw(env.env, view_world, markers=marks, **cam)
             if video:
-                frames.append(np.asarray(ce.draw(env.env, view_world, mode="rgb_array",
-                                                 width=video_wh[0], height=video_wh[1],
-                                                 markers=marks, **cam)))
+                if view is not None:
+                    view_img = view.frame(video_wh[1])
+                frames.append(beside(ce.draw(env.env, view_world, mode="rgb_array",
+                                             width=video_wh[0], height=video_wh[1],
+                                             markers=marks, **cam)))
         elif watch:                                     # its last frame, until every world ends
             ce.redraw(env.env, text=end_text)
     if watch:                                           # leave time to read the outcome
@@ -847,7 +861,8 @@ def main(argv=None):
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
     ap.add_argument("--watch", action="store_true", help="with --eval: draw world 0")
     ap.add_argument("--video", default=None, metavar="PATH",
-                    help="with --eval: save the viewed world's flight, .gif (or .mp4 with imageio-ffmpeg)")
+                    help="with --eval: save the viewed world's flight, .gif (or .mp4 with imageio-ffmpeg); "
+                         "with --splat, beside the drone's own camera")
     ap.add_argument("--perception-video", default=None, metavar="DIR",
                     help="with --eval: save the depth images perception gets in the viewed world, "
                          "with the detected holes, centres and the true opening drawn, as PNGs + video")
