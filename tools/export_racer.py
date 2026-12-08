@@ -55,7 +55,7 @@ def check(ckpt, out, n=256):
         return
     from race_obs import OBS_DIM, RacerNet
     with open(ckpt, "rb") as fh:
-        cfg = train_racer.PPOConfig(**pickle.load(fh)["cfg"])
+        cfg = train_racer.PPOConfig.from_saved(pickle.load(fh)["cfg"])
     agent = train_racer.PPO(cfg)
     agent.load(ckpt)
     net = RacerNet(out)

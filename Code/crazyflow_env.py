@@ -108,7 +108,7 @@ import jax.numpy as jnp
 import mujoco
 import mujoco.mjx as mjx
 import numpy as np
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from crazyflow.control import Control
 from crazyflow.sim import Sim
@@ -147,6 +147,10 @@ PLATE_T = 0.02                                  # board thickness, m
 PANEL_W, PANEL_H = 1.01, 1.51                   # the unknown window's panel
 PANEL_BOTTOM_M = 0.25                           # its bottom above the floor
 LEG_R = 0.015                                   # half-width of a stand's post
+# the easiest course (PerturbConfig.spread 0): the windows in race order on one straight line
+# along +x, square on and at one height. 0.6 m apart is the least _flyable() allows
+LINE_START = np.array([0.75, 0.0, 1.0])         # the first opening's centre
+LINE_STEP_M = 0.65                              # between one opening and the next
 PARK = np.array([-30.0, 0.0, -5.0])             # where unused hole variants wait, below the floor
 
 RACING_RGBA = "0.95 0.55 0.12 1"
@@ -169,6 +173,9 @@ class PerturbConfig:
     dz_m: float = 0.05              # vertical move
     yaw_deg: float = 10.0           # turn about the vertical, per window
     tilt_deg: float = 0.0           # roll/pitch of the board about its own axes
+    spread: float = 1.0             # where the windows are before they are moved and turned: 1 the
+                                    # training map, 0 one straight line, close together (LINE_START),
+                                    # in between a blend of the two (the curriculum's difficulty)
     mirror_prob: float = 0.0        # share of worlds that are mirrored: in those, each window is, on a
                                     # coin flip, reflected across the x axis (y -> -y, facing too)
                                     # before it is moved and turned. The race order stays the same.
@@ -477,6 +484,9 @@ class WorldLayout:
     start_yaw: float
     deltas: Dict[str, Tuple[float, float, float]]   # name -> (shift m, dz m, yaw deg), for the log
     mirrored: frozenset = frozenset()               # the windows mirrored across the x axis
+    # spread < 1: window name -> (opening centre, normal) before it was moved and turned, what
+    # the racer's map says in this world (empty: the training map, mirrored windows mirrored)
+    nominal: Dict[str, Tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -564,6 +574,21 @@ class P5CourseEnv:
         self._depth_cam_all_fn = jax.jit(jax.vmap(self._depth_cam_fn))   # every world, onboard camera
 
     # ------------------------------------------------------------------ sampling
+    def _nominal_pose(self, i: int, mirrored: bool):
+        """Front leg i's board pose (origin, rotation) before the random move and turn:
+        self.cfg.spread of the way from the straight line to the training map."""
+        leg, s = self.front[i], self.cfg.spread
+        o, R = self.train_pose[leg.name]
+        if mirrored:
+            o, R = mirrored_pose(o, R)
+        if s >= 1.0:
+            return o, R
+        c = leg.centre * MIRROR_X if mirrored else leg.centre
+        off = R.T @ (c - o)                                     # the opening's centre, board frame
+        R_s = Slerp([0.0, 1.0], Rotation.from_matrix([np.eye(3), R]))(s).as_matrix()
+        c_s = (1.0 - s) * (LINE_START + [i * LINE_STEP_M, 0.0, 0.0]) + s * c
+        return c_s - R_s @ off, R_s
+
     def _sample_world(self) -> WorldLayout:
         """Rejection-sample one flyable layout. Falls back to the training layout."""
         c = self.cfg
@@ -574,10 +599,8 @@ class P5CourseEnv:
         for _ in range(c.max_tries):
             variant = int(self.rng.integers(len(self.variants)))
             poses, deltas, openings = {}, {}, []
-            for leg in self.front:
-                o0, R0 = self.train_pose[leg.name]
-                if leg.name in mirrored:
-                    o0, R0 = mirrored_pose(o0, R0)
+            for i, leg in enumerate(self.front):
+                o0, R0 = self._nominal_pose(i, leg.name in mirrored)
                 yaw = math.radians(self.rng.uniform(-c.yaw_deg, c.yaw_deg))
                 tilt = np.radians(self.rng.uniform(-c.tilt_deg, c.tilt_deg, 2)) if c.tilt_deg > 0 else (0.0, 0.0)
                 R = rot_z(yaw) @ R0 @ Rotation.from_euler("xy", tilt).as_matrix()
@@ -593,9 +616,10 @@ class P5CourseEnv:
             if self._flyable(openings):
                 break
         else:
-            print("warning: no flyable layout in %d tries; using the training layout" % c.max_tries)
+            print("warning: no flyable layout in %d tries; using the unmoved layout" % c.max_tries)
             variant, mirrored = 0, frozenset()
-            poses = {n: (o.copy(), R.copy()) for n, (o, R) in self.train_pose.items()}
+            poses = {l.name: tuple(x.copy() for x in self._nominal_pose(i, False))
+                     for i, l in enumerate(self.front)}
             deltas = {n: (0.0, 0.0, 0.0) for n in poses}
             openings = [(l, self.boards.get(l.name, self.variants[0]), *poses[l.name],
                          poses[l.name][0] + poses[l.name][1] @ self.boards.get(l.name, self.variants[0]).opening_offset)
@@ -611,7 +635,13 @@ class P5CourseEnv:
             start = start + self.rng.uniform(-c.start_jitter_m, c.start_jitter_m, 3) * np.array([1, 1, 0.5])
         start_yaw = self.base.start_yaw_rad + math.radians(self.rng.uniform(-c.start_yaw_deg, c.start_yaw_deg))
         race = self._race_from(openings, start, start_yaw)
-        return WorldLayout(mocap_poses, variant, race, start, start_yaw, deltas, mirrored)
+        nominal = {}
+        if c.spread < 1.0:
+            for i, leg in enumerate(self.front):
+                o0, R0 = self._nominal_pose(i, leg.name in mirrored)
+                o1, R1 = self.train_pose[leg.name]
+                nominal[leg.name] = (o0 + R0 @ (R1.T @ (leg.centre - o1)), R0[:, 0].copy())
+        return WorldLayout(mocap_poses, variant, race, start, start_yaw, deltas, mirrored, nominal)
 
     def _flyable(self, openings) -> bool:
         """The checks a layout must pass; see the module docstring."""

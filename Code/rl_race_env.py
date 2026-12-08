@@ -706,7 +706,10 @@ class RaceVecEnv:
             # it is, as on race day (from the real map locate() would reject every detection:
             # the window is up to 0.75 m and 60 deg off)
             mirrored = self.env.layouts[w].mirrored
-            self.racers[w].priors = {
+            # ... and on the curriculum's easier courses (PerturbConfig.spread) it says where that
+            # course's windows are before they were moved and turned
+            self.racers[w].priors = {name: (c.copy(), n.copy()) for name, (c, n) in
+                                     self.env.layouts[w].nominal.items()} or {
                 name: (c * ce.MIRROR_X, n * ce.MIRROR_X) if name in mirrored else (c, n)
                 for name, (c, n) in self.map_priors[w].items()}
             self.racers[w].reset()

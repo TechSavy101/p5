@@ -113,15 +113,15 @@ class PPOConfig:
     accel_penalty_start: Optional[float] = None
     action_rate_penalty_start: Optional[float] = None
     crash_penalty_start: Optional[float] = None
-    crash_penalty_full_at: float = 0.8      # unused: older checkpoints' saved cfg has it
     align_weight_start: Optional[float] = None
     close_call_penalty_start: Optional[float] = None
     reward_ramp_steps: int = 0              # 0: total_steps
-    # course randomness schedule: the share of PerturbConfig's randomness (shifts, turns and
-    # the chance of a mirrored course) the courses start with, 0: exactly the layout Wrapper.py
-    # flies; it grows linearly to all of it by randomness_ramp_steps env steps (None: always all)
-    randomness_start: Optional[float] = None
-    randomness_ramp_steps: int = 0          # 0: half of total_steps
+    # curriculum: the course's difficulty, 0 (the windows on one straight line, close together,
+    # never moved) to 1 (the training map, PerturbConfig's full randomness). It starts at
+    # curriculum_start, held until a drone first flies a whole course, then rises in
+    # proportion to the completion rate (next_difficulty). None: always 1
+    curriculum_start: Optional[float] = None
+    curriculum_steps: int = 0               # env steps from 0 to 1 at 100% completion (0: a third of total_steps)
     log_std_decay_steps: int = 0            # ... over this many env steps, then held (0: total_steps)
     seed: int = 0
     max_time_s: float = 20.0
@@ -142,6 +142,11 @@ class PPOConfig:
     random_start_decay_steps: int = 0  # ... falling linearly from random_start_prob to random_start_min_prob over this many env steps (0: constant)
     random_start_min_prob: float = 0.0  # ... the floor the decay stops at
     random_start_focus: float = 0.0     # ... the fraction of random starts before the window, the turnaround and the first gate back
+
+    @classmethod
+    def from_saved(cls, saved: dict, **changes):
+        """A checkpoint's cfg, without the options this code no longer has."""
+        return cls(**{**{k: v for k, v in saved.items() if k in cls.__dataclass_fields__}, **changes})
 
 
 class RunningMeanStd:
@@ -383,21 +388,20 @@ def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int) -> RewardC
     return dc_replace(final, **{k: v0 + f * (getattr(final, k) - v0) for k, v0 in sched.items()})
 
 
-def randomness(cfg: PPOConfig, steps: int) -> float:
-    """The share (0-1) of the full course randomness after `steps` env steps: linear from
-    cfg.randomness_start to 1 at cfg.randomness_ramp_steps (half of cfg.total_steps when
-    0), then held; 1 when not scheduled."""
-    if cfg.randomness_start is None:
-        return 1.0
-    span = cfg.randomness_ramp_steps if cfg.randomness_ramp_steps > 0 else cfg.total_steps // 2
-    return cfg.randomness_start + (1.0 - cfg.randomness_start) * min(1.0, steps / max(span, 1))
+def next_difficulty(cfg: PPOConfig, difficulty: float, completion: float, steps: int) -> float:
+    """The curriculum's difficulty after `steps` more env steps at this completion rate (0-1):
+    it rises by steps / cfg.curriculum_steps (a third of cfg.total_steps when 0) x the rate,
+    to at most 1, and never falls."""
+    span = cfg.curriculum_steps if cfg.curriculum_steps > 0 else cfg.total_steps / 3
+    return min(1.0, difficulty + completion * steps / max(span, 1))
 
 
-def scaled_perturb(full: PerturbConfig, f: float) -> PerturbConfig:
-    """`full` with every bound on the layouts' randomness, and the share of mirrored
-    courses, multiplied by f (0: the training layout, 1: full)."""
-    return dc_replace(full, **{k: f * getattr(full, k) for k in (
-        "shift_m", "dz_m", "yaw_deg", "tilt_deg", "mirror_prob", "start_jitter_m", "start_yaw_deg")})
+def course_at(full: PerturbConfig, difficulty: float) -> PerturbConfig:
+    """`full` at a difficulty from 0 to 1: how far the windows have spread from the straight
+    line to the training map, and every bound on their random moves and turns, x difficulty.
+    The share of mirrored courses stays as it is."""
+    return dc_replace(full, spread=difficulty, **{k: difficulty * getattr(full, k) for k in (
+        "shift_m", "dz_m", "yaw_deg", "tilt_deg", "start_jitter_m", "start_yaw_deg")})
 
 
 def random_start_prob(cfg: PPOConfig, steps: int) -> float:
@@ -418,8 +422,15 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
         d = agent.load(resume)
         done_steps = int(d.get("steps", 0))
         print("resumed %s at %d steps" % (resume, done_steps))
-    env = make_env(cfg, perturb, reward)            # built for the full randomness ...
-    env.set_perturb(scaled_perturb(perturb, randomness(cfg, done_steps)))   # ... its first courses have this much
+    curriculum = cfg.curriculum_start is not None
+    difficulty, unlocked = (cfg.curriculum_start if curriculum else 1.0), False
+    if resume and curriculum:                       # carry on where a curriculum run was
+        difficulty, unlocked = d.get("difficulty", difficulty), d.get("unlocked", False)
+    full_runs = []                                  # the last 200 episodes flown from before the first
+                                                    # window (no legs credited): did they finish?
+    env = make_env(cfg, perturb, reward)            # built for the full difficulty ...
+    if curriculum:
+        env.set_perturb(course_at(perturb, difficulty))     # ... its first courses are this hard
     print(env.splat.describe() if env.splat is not None
           else "no images: true layout + noise %s" % (env.noise,) if env.noise is not None
           else "mjx images: depth only, %d px wide" % cfg.depth_width)
@@ -464,9 +475,9 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             t0 = time.time()
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 env.random_start_prob = random_start_prob(cfg, done_steps)
-            rand = randomness(cfg, done_steps)          # how random this rollout's new courses are
-            if cfg.randomness_start is not None:
-                env.set_perturb(scaled_perturb(perturb, rand))
+            if curriculum:                              # how hard this rollout's new courses are
+                env.set_perturb(course_at(perturb, difficulty))
+            flown = difficulty                          # (it rises below, for the next rollout)
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
             if sched:                                   # this rollout's reward weights
@@ -497,6 +508,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                                    int(info["gates"][w] - info["start_gate"][w]),
                                    info["reward_terms"][w].copy(), bool(info["stalled"][w]),
                                    int(info["gates"][w])))
+                    if info["start_gate"][w] == 0:
+                        full_runs.append(bool(info["complete"][w]))
                     ep_ret[w] = 0.0
                     n_ep += 1
                 obs, priv = obs2, info["critic_obs"]
@@ -508,6 +521,12 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             update += 1
             fps = T * N / (time.time() - t0)
             recent = recent[-200:]
+            full_runs = full_runs[-200:]
+            full_rate = float(np.mean(full_runs)) if full_runs else 0.0
+            if curriculum:
+                unlocked = unlocked or any(full_runs)
+                if unlocked:
+                    difficulty = next_difficulty(cfg, difficulty, full_rate, T * N)
             R = np.array([e[0] for e in recent]) if recent else np.zeros(1)
             P = np.array([e[1] for e in recent]) if recent else np.zeros(1)
             comp = np.array([e[3] for e in recent]) if recent else np.zeros(1)
@@ -536,22 +555,24 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 print("          random starts now %.1f%%" % (100 * env.random_start_prob))
-            if cfg.randomness_start is not None:
+            if curriculum:
                 c = env.env.cfg
-                print("          course randomness now %.1f%%: shift %.3f m, dz %.3f m, yaw %.1f deg, mirrored %.1f%%"
-                      % (100 * rand, c.shift_m, c.dz_m, c.yaw_deg, 100 * c.mirror_prob))
+                print("          course difficulty %.1f%% (%s): shift %.3f m, dz %.3f m, yaw %.1f deg, mirrored %.0f%%"
+                      % (100 * flown, "whole courses finished %.0f%%" % (100 * full_rate) if unlocked
+                         else "held until a drone finishes a whole course",
+                         c.shift_m, c.dz_m, c.yaw_deg, 100 * c.mirror_prob))
             if sched:
                 print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
-            agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps})
+            agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps, "difficulty": difficulty, "unlocked": unlocked})
             # best: the highest mean return of the last 200 episodes (every reward term), or
             # with best_by="points" the most points, then the fastest finishes
             if recent:
                 key = (R.mean() if best_by == "return"
                        else P.mean() - (0.01 * ft.mean() if len(ft) else 1.0))
-                if key > best or rand < 1.0:            # courses still getting harder: scores do not
-                    best = key if rand >= 1.0 else -np.inf   # compare yet, so best.pkl is just the latest
-                    agent.save(os.path.join(run_dir, "best.pkl"), {"steps": done_steps})
+                if key > best or flown < 1.0:           # courses still getting harder: scores do not
+                    best = key if flown >= 1.0 else -np.inf   # compare yet, so best.pkl is just the latest
+                    agent.save(os.path.join(run_dir, "best.pkl"), {"steps": done_steps, "difficulty": difficulty, "unlocked": unlocked})
     finally:
         fh.close()
         env.close()
@@ -623,7 +644,7 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     with open(path, "rb") as fh:
         saved = pickle.load(fh)["cfg"]
     # always from the layout's start, whatever the run trained with
-    cfg = PPOConfig(**{**saved, "worlds": worlds, "seed": seed, "random_start": False})
+    cfg = PPOConfig.from_saved(saved, worlds=worlds, seed=seed, random_start=False)
     agent = PPO(cfg)
     agent.load(path)
     if max_time_s:
@@ -780,13 +801,14 @@ def main(argv=None):
     ap.add_argument("--reward_ramp_steps", type=float, default=0,
                     help="env steps over which the --*_start terms reach their values "
                          "(default 0: --steps), then hold")
-    ap.add_argument("--randomness_start", type=float, default=None,
-                    help="schedule the course randomness: start with this share (0-1) of --shift, --yaw, "
-                         "--dz and --mirror_prob (0: the layout Wrapper.py flies) and grow linearly "
-                         "to all of it by --randomness_ramp_steps (default: all of it throughout)")
-    ap.add_argument("--randomness_ramp_steps", type=float, default=0,
-                    help="with --randomness_start: env steps to the full randomness "
-                         "(default 0: half of --steps), then hold")
+    ap.add_argument("--curriculum_start", type=float, default=None,
+                    help="start on easy courses: difficulty 0 is the windows on one straight line, close "
+                         "together; 1 the real layout with the full --shift, --yaw and --dz. Held at "
+                         "this value until a drone first flies a whole course, then rises in proportion to "
+                         "the completion rate (default: always 1)")
+    ap.add_argument("--curriculum_steps", type=float, default=0,
+                    help="with --curriculum_start: env steps from difficulty 0 to 1 if every drone "
+                         "finished; half as fast at 50%% (default 0: a third of --steps)")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
@@ -907,8 +929,7 @@ def main(argv=None):
                     align_weight_start=a.align_weight_start,
                     close_call_penalty_start=a.close_call_penalty_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
-                    randomness_start=a.randomness_start,
-                    randomness_ramp_steps=int(a.randomness_ramp_steps),
+                    curriculum_start=a.curriculum_start, curriculum_steps=int(a.curriculum_steps),
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
                     noise_jitter_per_m=a.noise_jitter_per_m, noise_jitter_yaw_per_m_deg=a.noise_jitter_yaw_per_m,
@@ -916,8 +937,8 @@ def main(argv=None):
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole,
                             mirror_prob=a.mirror_prob)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
-    if a.randomness_start is not None and not 0.0 <= a.randomness_start <= 1.0:
-        ap.error("--randomness_start is a share, 0 to 1")
+    if a.curriculum_start is not None and not 0.0 <= a.curriculum_start <= 1.0:
+        ap.error("--curriculum_start goes from 0 to 1")
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
     if cfg.random_start:

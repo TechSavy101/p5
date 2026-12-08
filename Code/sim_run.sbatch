@@ -37,9 +37,10 @@ NOISE=""
 # below moves linearly from its _start value to the value in REWARD: jerk penalties
 # 0 -> full (learn to pass the gates first, then fly smoothly), the crash penalty -50 -> -300.
 # best.pkl is then chosen by race points, not return. The close-call penalty goes 0 -> full.
-# Course randomness (--shift, --yaw, --dz and --mirror_prob, the share of mirrored courses)
-# grows from none, the layout Wrapper.py flies, to full over the first half of the run
-# (--randomness_ramp_steps); until then best.pkl is just the latest.
+# Curriculum: the courses start with the windows on one straight line, close together, and
+# once a drone has flown a whole course spread out to the real layout and its full --shift
+# and --yaw, faster the more drones finish (--curriculum_steps: at 100%). Half the courses are
+# mirrored throughout. Until the full difficulty, best.pkl is just the latest.
 # Looking: windows move up to 0.3 m / 20 deg from the map (--shift/--yaw, race day's
 # P5_MAP_JITTER test), so flying on the map alone misses; detections are noisier far
 # away and seen obliquely, and are blended by locate() (LayoutNoise), so nearer, squarer, more
@@ -48,7 +49,7 @@ NOISE=""
 # facing term, --align_weight 0). It only pays once a window is in view, so --look_penalty
 # charges up to 2 a frame the next window goes undetected because the camera
 # points to its side or the drone flies too far above or below it.
-SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --randomness_start 0"
+SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --curriculum_start 0 --curriculum_steps 10000000 --mirror_prob 0.5"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"
