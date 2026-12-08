@@ -728,6 +728,10 @@ def main(argv=None):
     ap.add_argument("--shift", type=float, default=PerturbConfig.shift_m)
     ap.add_argument("--yaw", type=float, default=PerturbConfig.yaw_deg)
     ap.add_argument("--dz", type=float, default=PerturbConfig.dz_m)
+    ap.add_argument("--mirror_prob", type=float, default=0.5,
+                    help="share of training episodes whose course is mirrored: each window, on its own "
+                         "coin flip, is reflected across the x axis (y -> -y), in the same race order "
+                         "(0: never; --eval never does)")
     ap.add_argument("--hole", choices=("measured", "random"), default=PerturbConfig.unknown_hole,
                     help="the unknown window in MuJoCo: the real panel (unknown_panel.json) or "
                          "random hole variants")
@@ -899,7 +903,8 @@ def main(argv=None):
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
                     noise_jitter_per_m=a.noise_jitter_per_m, noise_jitter_yaw_per_m_deg=a.noise_jitter_yaw_per_m,
                     noise_fuse=not a.noise_no_fuse)
-    perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole)
+    perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole,
+                            mirror_prob=a.mirror_prob)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))

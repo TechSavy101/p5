@@ -39,7 +39,9 @@ rebuilding anything. Per world, each window is:
     * raised or lowered by up to `dz_m`,
     * turned about the vertical by up to `yaw_deg`, so the angles BETWEEN
       windows change too (they are drawn independently),
-    * optionally tilted by up to `tilt_deg`.
+    * optionally tilted by up to `tilt_deg`,
+    * in a share `mirror_prob` of worlds, first mirrored across the x axis (y -> -y) on
+      a coin flip of its own: 16 base courses, all flown in the same order.
 The unknown window, by `unknown_hole`:
     "measured" (default)  the real panel, from Code/unknown_panel.json
             (tools/measure_panel.py, from the scene's ESDF): its outline, its
@@ -167,6 +169,9 @@ class PerturbConfig:
     dz_m: float = 0.05              # vertical move
     yaw_deg: float = 10.0           # turn about the vertical, per window
     tilt_deg: float = 0.0           # roll/pitch of the board about its own axes
+    mirror_prob: float = 0.0        # share of worlds that are mirrored: in those, each window is, on a
+                                    # coin flip, reflected across the x axis (y -> -y, facing too)
+                                    # before it is moved and turned. The race order stays the same.
     unknown_hole: str = "measured"  # the unknown window: "measured" (the real panel) or "random"
     hole_variants: int = 4          # "random": unknown-window hole shapes built into the model
     decoys: Tuple[int, int] = (2, 4)    # decoy holes per panel (min, max)
@@ -197,6 +202,15 @@ def board_frame(normal, up) -> np.ndarray:
 def rot_z(a):
     c, s = math.cos(a), math.sin(a)
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+MIRROR_X = np.array([1.0, -1.0, 1.0])           # reflection across the x axis (the course's length)
+
+
+def mirrored_pose(o, R):
+    """A board's pose reflected across the x axis: its place and the way it faces. The
+    board itself is turned, not reflected (R stays a rotation), so its holes keep their shape."""
+    return o * MIRROR_X, board_frame(R[:, 0] * MIRROR_X, R[:, 2] * MIRROR_X)
 
 
 def in_box(p, margin):
@@ -462,6 +476,7 @@ class WorldLayout:
     start: np.ndarray
     start_yaw: float
     deltas: Dict[str, Tuple[float, float, float]]   # name -> (shift m, dz m, yaw deg), for the log
+    mirrored: frozenset = frozenset()               # the windows mirrored across the x axis
 
 
 # --------------------------------------------------------------------------- #
@@ -552,11 +567,17 @@ class P5CourseEnv:
     def _sample_world(self) -> WorldLayout:
         """Rejection-sample one flyable layout. Falls back to the training layout."""
         c = self.cfg
+        # drawn once, not per try: rejection must not favour the courses that fit easily
+        mirrored = frozenset()
+        if c.mirror_prob > 0 and self.rng.random() < c.mirror_prob:
+            mirrored = frozenset(l.name for l in self.front if self.rng.random() < 0.5)
         for _ in range(c.max_tries):
             variant = int(self.rng.integers(len(self.variants)))
             poses, deltas, openings = {}, {}, []
             for leg in self.front:
                 o0, R0 = self.train_pose[leg.name]
+                if leg.name in mirrored:
+                    o0, R0 = mirrored_pose(o0, R0)
                 yaw = math.radians(self.rng.uniform(-c.yaw_deg, c.yaw_deg))
                 tilt = np.radians(self.rng.uniform(-c.tilt_deg, c.tilt_deg, 2)) if c.tilt_deg > 0 else (0.0, 0.0)
                 R = rot_z(yaw) @ R0 @ Rotation.from_euler("xy", tilt).as_matrix()
@@ -573,7 +594,7 @@ class P5CourseEnv:
                 break
         else:
             print("warning: no flyable layout in %d tries; using the training layout" % c.max_tries)
-            variant = 0
+            variant, mirrored = 0, frozenset()
             poses = {n: (o.copy(), R.copy()) for n, (o, R) in self.train_pose.items()}
             deltas = {n: (0.0, 0.0, 0.0) for n in poses}
             openings = [(l, self.boards.get(l.name, self.variants[0]), *poses[l.name],
@@ -590,7 +611,7 @@ class P5CourseEnv:
             start = start + self.rng.uniform(-c.start_jitter_m, c.start_jitter_m, 3) * np.array([1, 1, 0.5])
         start_yaw = self.base.start_yaw_rad + math.radians(self.rng.uniform(-c.start_yaw_deg, c.start_yaw_deg))
         race = self._race_from(openings, start, start_yaw)
-        return WorldLayout(mocap_poses, variant, race, start, start_yaw, deltas)
+        return WorldLayout(mocap_poses, variant, race, start, start_yaw, deltas, mirrored)
 
     def _flyable(self, openings) -> bool:
         """The checks a layout must pass; see the module docstring."""
@@ -1003,8 +1024,9 @@ def flyby(env: P5CourseEnv, view_world: int = 0, speed: float = 0.8, render: boo
                     continue
                 f.checked.add(i)
                 depth, cam_p, cam_R = env.render_depth(w, return_pose=True)
-                # the prior is the TRAINING map (flipped on the run back), as on race day
-                det = finder.find(depth, p, yaw, base.centre, base.normal, rgb=None,
+                # the prior is the TRAINING map (flipped on the run back), as on race day; a mirrored window's is mirrored
+                m = MIRROR_X if leg.name.replace("_back", "") in env.layouts[w].mirrored else np.ones(3)
+                det = finder.find(depth, p, yaw, base.centre * m, base.normal * m, rgb=None,
                                   dark_is_hole=False, cam_R=cam_R, cam_pos=cam_p)
                 talk = verbose and (w == view_world or not render)
                 if det is None:
@@ -1131,6 +1153,8 @@ def main(argv=None):
     ap.add_argument("--dz", type=float, default=PerturbConfig.dz_m, help="window height change, m")
     ap.add_argument("--yaw", type=float, default=PerturbConfig.yaw_deg, help="window turn, deg")
     ap.add_argument("--tilt", type=float, default=PerturbConfig.tilt_deg, help="window tilt, deg")
+    ap.add_argument("--mirror_prob", type=float, default=PerturbConfig.mirror_prob,
+                    help="share of worlds whose windows are mirrored across the x axis")
     ap.add_argument("--hole", choices=("measured", "random"), default=PerturbConfig.unknown_hole,
                     help="the unknown window: the real panel, or random hole variants")
     ap.add_argument("--variants", type=int, default=PerturbConfig.hole_variants,
@@ -1143,6 +1167,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     cfg = PerturbConfig(shift_m=a.shift, dz_m=a.dz, yaw_deg=a.yaw, tilt_deg=a.tilt,
+                        mirror_prob=a.mirror_prob,
                         hole_variants=a.variants, unknown_hole=a.hole)
     env = P5CourseEnv(n_worlds=a.worlds, seed=a.seed, perturb=cfg)
     env.reset(seed=a.seed)

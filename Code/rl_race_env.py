@@ -8,7 +8,8 @@
     cobs = env.critic_obs()                             # (n_worlds, PRIV_DIM): the critic's extra inputs
 
 Worlds that end are reset automatically, onto a NEW random layout: every
-episode flies a course nobody has flown before. `info["final_obs"]` holds
+episode flies a course nobody has flown before (with PerturbConfig.mirror_prob, some
+with windows mirrored across the x axis, on the racer's map as well). `info["final_obs"]` holds
 the last observation of a world that ended, for bootstrapping a truncation.
 (Gymnasium's vector API calls this same-step autoreset.)
 
@@ -494,6 +495,7 @@ class RaceVecEnv:
         self.box_half = 0.5 * (ce.BOX_MAX - ce.BOX_MIN)
         # one FinalRacer per world, used for its perception only (see the module docstring)
         self.racers = [racer_mod.FinalRacer(record_fpv=False, verbose=False) for _ in range(self.n)]
+        self.map_priors = [dict(r.priors) for r in self.racers]     # each racer's unmirrored map
         # the drone's collision shape (its one colliding geom: a sphere), for contacts
         # without MJX in images="noise"
         mj = self.sim.mj_model
@@ -698,6 +700,13 @@ class RaceVecEnv:
             if self.rcfg.finish_at_last_board and self.true_legs[w][-1].kind == "finish":
                 gates = gates[:-1]                         # complete past the last board
             self.courses[w] = GateCourse([Gate.from_dict(g) for g in gates])
+            # a mirrored window is mirrored on the racer's map too: the map says roughly where
+            # it is, as on race day (from the real map locate() would reject every detection:
+            # the window is up to 0.75 m and 60 deg off)
+            mirrored = self.env.layouts[w].mirrored
+            self.racers[w].priors = {
+                name: (c * ce.MIRROR_X, n * ce.MIRROR_X) if name in mirrored else (c, n)
+                for name, (c, n) in self.map_priors[w].items()}
             self.racers[w].reset()
             k = starts[w][2] if w in starts else 0
             # a random start: the legs before it count as flown, for the course
