@@ -32,7 +32,6 @@ PY=${PY:-$HOME/.conda/envs/ar_p5/bin/python}
 export PATH="$(dirname "$PY"):$PATH"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false   # JAX and gsplat share the GPU: allocate memory as needed
 export PYTHONUNBUFFERED=1
-export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl   # draw the video without a display
 
 OUT="$(dirname "$MODEL")"
 VIDEO="$OUT/race_video.gif"
@@ -43,10 +42,23 @@ import jax, torch, gsplat, imageio
 assert torch.cuda.is_available(), 'torch sees no GPU'
 print('jax', jax.__version__, jax.devices(), ' torch', torch.__version__, ' gsplat', gsplat.__version__)"
 
+# The chase view is drawn by MuJoCo, without a display, through EGL. Where EGL does not
+# work (some nodes have no libEGL), film the splat camera alone: that needs no OpenGL.
+CAMERA=""
+if GLERR=$(MUJOCO_GL=egl PYOPENGL_PLATFORM=egl "$PY" -c "
+import mujoco
+mujoco.Renderer(mujoco.MjModel.from_xml_string('<mujoco/>'), 64, 64)" 2>&1); then
+    export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl
+else
+    CAMERA="--camera-only"
+    unset MUJOCO_GL PYOPENGL_PLATFORM        # importing mujoco fails if it is told to use a missing EGL
+    echo "no EGL on this node ($(tail -n 1 <<< "$GLERR")): the video is the splat camera alone, no chase view"
+fi
+
 # --splat-backend gpu: fail rather than fall back to the CPU's seconds per frame
 set +e
 "$PY" Code/train_racer.py --eval "$MODEL" --splat --splat-backend gpu --worlds 16 \
-    --video "$VIDEO" "$@" 2>&1 | tee "$OUT/race_eval.txt"
+    --video "$VIDEO" $CAMERA "$@" 2>&1 | tee "$OUT/race_eval.txt"
 STATUS=${PIPESTATUS[0]}
 set -e
 

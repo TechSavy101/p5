@@ -660,11 +660,12 @@ def perception_markers(env: RaceVecEnv, w: int) -> list:
 
 def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=None,
              images=None, splat_backend=None, video=None, video_wh=(960, 540), follow=True,
-             perception_dir=None):
+             perception_dir=None, camera_only=False):
     """Fly one episode on each of `worlds` fresh layouts with the mean action; print the
     race result per world as Wrapper.py would. video: save world view_world's flight
     (offscreen, 15 fps) to this path, .gif, or .mp4 if imageio-ffmpeg is installed; with
     splat images, beside the drone's own splat camera and what it detected (splat_view).
+    camera_only: that camera alone, so nothing needs OpenGL (a node without EGL).
     watch / video draw perception's estimates (perception_markers); follow: a chase
     camera on the drone instead of the whole course. The overlay counts the gates passed;
     when the world ends, its last frame stays up with the outcome. perception_dir: record every depth
@@ -697,6 +698,10 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     def beside(img):
         """A drawn frame, with the drone's camera (if any) on its left."""
         return np.asarray(img) if view_img is None else np.hstack([view_img, np.asarray(img)])
+    chase = bool(video) and not camera_only     # film MuJoCo's view of the flight
+    if camera_only and (view is None or watch):
+        raise SystemExit("--camera-only needs --splat and --video, without --watch")
+
     obs = env.reset()
     over = np.zeros(worlds, bool)
     result = [None] * worlds
@@ -738,7 +743,7 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
                 end_text = overlay(t_end, g, "FINISHED" if comp else "CRASHED" if crash else "TIMED OUT",
                                    n_det, n_acc)
                 if video and frames:                    # hold the outcome for 2 s
-                    frames += [beside(ce.redraw(env.env, "rgb_array", end_text))] * 30
+                    frames += [beside(ce.redraw(env.env, "rgb_array", end_text)) if chase else view_img] * 30
         # a world that ends is reset onto a new layout in the same step: stop drawing it
         if (watch or video) and not over[view_world]:
             marks = perception_markers(env, view_world)
@@ -755,7 +760,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
             if video:
                 if view is not None:
                     view_img = view.frame(video_wh[1])
-                frames.append(beside(ce.draw(env.env, view_world, mode="rgb_array",
+                frames.append(view_img if not chase else
+                              beside(ce.draw(env.env, view_world, mode="rgb_array",
                                              width=video_wh[0], height=video_wh[1],
                                              markers=marks, **cam)))
         elif watch:                                     # its last frame, until every world ends
@@ -863,6 +869,8 @@ def main(argv=None):
     ap.add_argument("--video", default=None, metavar="PATH",
                     help="with --eval: save the viewed world's flight, .gif (or .mp4 with imageio-ffmpeg); "
                          "with --splat, beside the drone's own camera")
+    ap.add_argument("--camera-only", action="store_true",
+                    help="with --eval --splat --video: the drone's camera alone, no chase view (needs no OpenGL)")
     ap.add_argument("--perception-video", default=None, metavar="DIR",
                     help="with --eval: save the depth images perception gets in the viewed world, "
                          "with the detected holes, centres and the true opening drawn, as PNGs + video")
@@ -959,7 +967,8 @@ def main(argv=None):
     if a.eval:
         evaluate(a.eval, worlds=a.worlds, watch=a.watch, images=images,
                  splat_backend=a.splat_backend, video=a.video, view_world=a.view,
-                 follow=not a.wide, perception_dir=a.perception_video)
+                 follow=not a.wide, perception_dir=a.perception_video,
+                 camera_only=a.camera_only)
         return 0
     cfg = PPOConfig(worlds=a.worlds, total_steps=a.steps, rollout=a.rollout, lr=a.lr, seed=a.seed,
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
