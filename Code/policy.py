@@ -127,6 +127,14 @@ K_FENCE = 2.0                           # 1/s: allowed speed towards a face = K_
 # cannot follow it (e.g. while the drone's safety system is landing it).
 Z_TARGET_MIN = BOX_MIN[2] + FENCE_MARGIN_M
 Z_TARGET_MAX = BOX_MAX[2] - FENCE_MARGIN_M
+# the last window and the finish leg after it (last_leg_command)
+OPENING_TOL_M = 0.115                   # a crossing this far outside the estimated opening still counts:
+                                        # halfway to the board's edge (opening 0.47 m, board 0.94 m)
+RETRY_BACK_M = 0.55                     # flown past the window's side: back to this far before it
+RETRY_OUT_M = 0.08                      # ... passing its side this much further out than we came
+RETRY_BOX_M = 0.15                      # ... and this far inside the flight box
+RETRIES_MAX = 2                         # times it is flown again before giving up and hovering
+V_JUMP_MAX = 1.0                        # m/s: a measured velocity further than this from the command is bad
 D_EXIT_MIN = 0.20                       # an exit point is never closer than this past a window
 D_PRE_BOX_MIN = 0.25                    # a run-in shortened by the box is never shorter than this
 # estimate fusion
@@ -266,6 +274,9 @@ class FinalRacer(Policy):
     # PolicyContract.load("p5_contract.json").observation.sensor.fingerprint()
     # and the runtime will refuse to fly it through any other camera.
     sensor_fingerprint = None
+    # ours: advance_legs() counts the last window only when crossed inside its opening
+    # (RLRacer and train_racer.py --eval; off in training)
+    check_last_window = False
 
     def __init__(self, record_fpv=True, verbose=True):
         ######## TODO - LOAD YOUR NETWORKS ########
@@ -306,6 +317,11 @@ class FinalRacer(Policy):
         self.z_target = None        # our copy of the runtime's height target (see fence())
         self.shaper = SpeedShaper(a_max=A_MAX, a_lat=A_LAT, vz_max=VZ_MAX, j_max=J_MAX)
         self.hold_ctrl.reset()
+        # the network's handoff (last_leg_command)
+        self.scripted = None        # None: the network flies; else "finish", "back", "again" or "give_up"
+        self.missed_at = None       # where the last window's plane was crossed outside its opening
+        self.n_missed = 0           # how often that happened
+        self.p_last = None          # the position advance_legs() last saw
 
     @property
     def next_leg(self):
@@ -645,6 +661,108 @@ class FinalRacer(Policy):
             self.shaper.v_prev = v.copy()
         return v
 
+    # -- after the network (ours): the last window's check and the finish leg -----
+    def missed_last_window(self, e, p):
+        """advance_legs() found p past leg self.leg's plane (estimate e). True if that leg
+        is the last window and the plane was crossed outside its opening, so it must be
+        flown again; the crossing point is kept in missed_at until the drone is back."""
+        legs = self.race.legs
+        if self.leg + 1 >= len(legs) or legs[self.leg + 1].kind != "finish":
+            return False
+        if self.missed_at is None:
+            p1 = np.asarray(p, float)
+            p0 = p1 if self.p_last is None else self.p_last
+            a0, a1 = e.along(p0), e.along(p1)
+            x = p0 + np.clip(-a0 / max(a1 - a0, 1e-9), 0.0, 1.0) * (p1 - p0)   # on the plane
+            lat, leg = e.lateral(x), legs[self.leg]
+            if math.hypot(lat[0], lat[1]) <= leg.width_m / 2 + OPENING_TOL_M and \
+                    abs(lat[2]) <= leg.height_m / 2 + OPENING_TOL_M:
+                return False
+            self.missed_at = x
+            self.n_missed += 1
+        return True
+
+    def note_command(self, v_world, yaw_rate, t_s):
+        """The network's command this frame: where the scripted flight takes over from."""
+        self.shaper.v_prev = np.asarray(v_world, float).copy()
+        self.yaw_rate_prev = float(yaw_rate)
+        self.t_prev = float(t_s)
+
+    def last_leg_command(self, state):
+        """The scripted end of a race the network flies: (world velocity, yaw rate), or
+        None while the network is to fly. Call once a frame, after advance_legs() and
+        perception; RLRacer and train_racer.py --eval both do.
+
+        finish    past the last window: across the line, then stop (done: hover)
+        back      past the last window's plane but not through its opening: stop, and
+                  go back to before the board the way we came
+        again     fly the last window, on the estimate, with perception looking again
+        give_up   missed it RETRIES_MAX times more: hover
+        The first frame starts from the MEASURED velocity, not the network's last
+        command: the drone lags its commands, so the path must start along its motion."""
+        leg = self.next_leg
+        if leg is None:
+            want = "finish"
+        elif leg.kind == "finish":
+            want = "finish"
+        elif self.missed_at is not None:
+            want = "give_up" if self.n_missed > RETRIES_MAX else "back"
+        elif self.scripted is not None:
+            want = "again"
+        else:
+            return None
+        p, yaw, t = np.asarray(state.position_m, float), float(state.yaw_rad), float(state.t_s)
+        if want != self.scripted:
+            if self.scripted is None:
+                v, cmd = np.asarray(state.velocity_ms, float), self.shaper.v_prev
+                ok = np.all(np.isfinite(v)) and np.linalg.norm(v - cmd) <= V_JUMP_MAX
+                self.shaper.reset(v if ok else cmd)
+            self.log(state, {"finish": "finish leg: scripted flight takes over from the network",
+                             "back": "missed the last window's opening: going back to fly it again",
+                             "again": "flying the last window again",
+                             "give_up": "missed the last window again: hovering"}[want])
+            self.hold = None
+            self.scripted = want
+            self.stopped = False                                # back: not yet
+        if leg is None:
+            v_world, yaw_des = self.brake(state), heading(self.race.legs[-1].normal)
+        else:
+            e = self.estimate(self.leg)
+            self.target = e.c.copy()
+            yaw_des = heading(leg.normal if leg.kind == "finish" else e.n)
+            if want == "back":
+                v_world = self.fly_back(e, p, state)
+            elif want == "give_up":
+                v_world = self.brake(state)
+            else:
+                v_world = self.follow_leg(leg, e, state)
+            self.mode = want
+        return self.fence(v_world, state), self.yaw_command(yaw, yaw_des, t)
+
+    def fly_back(self, e, p, state):
+        """One tick of "back": brake, then slowly in straight lines, stopping at each point:
+        level with where we crossed the plane, back past the board's side there (a little
+        further out), and in front of the opening. Only the first two pass the board, and
+        both run along its normal, so neither cuts its corner."""
+        if not self.stopped and np.linalg.norm(self.shaper.v_prev) > 0.10:
+            return self.brake(state)
+        if not self.stopped:
+            self.stopped = True
+            lat = e.lateral(self.missed_at)
+            x = clamp_box(self.missed_at + RETRY_OUT_M * lat / max(np.linalg.norm(lat), 1e-9), RETRY_BOX_M)
+            # shorter near the box's side, where clamping the point moves it towards the board
+            d = fit_along(x, -e.n, RETRY_BACK_M, 0.25, RETRY_BOX_M)
+            self.back_pts = [clamp_box(q, RETRY_BOX_M) for q in         # the fence stops short of the box
+                             (x + 0.20 * e.n, x - d * e.n, e.c - RETRY_BACK_M * e.n)]
+        if np.linalg.norm(p - self.back_pts[0]) < 0.07:
+            self.back_pts.pop(0)
+        if not self.back_pts:
+            self.missed_at = None                               # back: next frame, "again"
+            e.frozen = False                                    # and look at it again
+            return self.brake(state)
+        path = build_path(p, np.zeros(3), self.back_pts[:1], [np.zeros(3)])
+        return self.shaper.command(path, p, V_UNLOCKED, float(state.t_s), stop_at_end=True)
+
     # -- the race --------------------------------------------------------------
     def act(self, obs, state) -> Action:
         if self.K is None:
@@ -798,14 +916,17 @@ class RLRacer(FinalRacer):
          takes our Action as m/s, it does not scale it;
       4. FinalRacer's flight-box fence on the velocity, as a safety layer the
          network never had in training. After the finish: brake and hover.
-    The finish leg is flown by FinalRacer's scripted path (follow_leg), not the
-    network: training ends an episode at the last board (gate_1_back,
-    RewardConfig.finish_at_last_board), so the network never saw that leg.
+    The finish leg is flown by FinalRacer's scripted path (last_leg_command), not
+    the network: training ends an episode at the last board (gate_1_back,
+    RewardConfig.finish_at_last_board), so the network never saw that leg. It takes
+    over once that board's opening is flown through; flown past its side instead, it
+    goes back and flies it again. train_racer.py --eval flies the same code.
     The network sees the measured velocity (state.velocity_ms: the change in
     position over the last frame), as it did in training.
     """
 
     name = "p5_rl_racer"
+    check_last_window = True
 
     def __init__(self, weights=None, record_fpv=True, verbose=True):
         import race_obs
@@ -826,7 +947,6 @@ class RLRacer(FinalRacer):
         super().reset()
         if hasattr(self, "history"):        # FinalRacer.__init__ calls reset() before it exists
             self.history.reset()
-        self.scripted_finish = False        # flying the finish leg on FinalRacer's path
 
     def act(self, obs, state) -> Action:
         if self.K is None:
@@ -855,33 +975,20 @@ class RLRacer(FinalRacer):
             seen = self.locate(det, obs.depth_m, state) is not None
         self.finder.camera_pose = None
 
-        # 3. the network
-        if leg is None:
-            v_world, yaw_rate = self.brake(state), 0.0             # done: stop and hover
-        elif leg.kind == "finish":
-            # never trained on (see the class docstring): FinalRacer flies it, across
-            # the line square on and at any height, then stops behind it
-            if not self.scripted_finish:
-                self.scripted_finish = True
-                self.shaper.reset(self.shaper.v_prev)              # the path starts from the last command
-                self.log(state, "finish leg: scripted flight takes over from the network")
-            e = self.estimate(self.leg)
-            self.target = e.c.copy()
-            v_world = self.follow_leg(leg, e, state)
-            yaw_rate = self.yaw_command(yaw, heading(leg.normal), t)
+        # 3. the scripted end of the race (fenced already), or the network and
+        # 4. the fence
+        out = self.last_leg_command(state)
+        if out is not None:
+            v_world, yaw_rate = out
+            self.t_prev = t
         else:
             o = self.ro.build_obs(self, p, v, yaw, seen, self.history.past[0])
             raw = self.policy_net(o)
             self.history.push(raw)                                 # seen next frame, as in training
             v_body, yaw_rate = self.ro.raw_to_command(raw)
-            v_world = body_to_world(v_body, yaw)
-            self.yaw_rate_prev = float(yaw_rate)                   # yaw_command()'s rate limit starts here
+            v_world = self.fence(body_to_world(v_body, yaw), state)
             self.target = self.estimate(self.leg).c.copy()
-
-        # 4. the fence
-        v_world = self.fence(v_world, state)
-        self.shaper.v_prev = np.asarray(v_world, float).copy()     # brake() slows down from here
-        self.t_prev = t
+            self.note_command(v_world, yaw_rate, t)
 
         if self.fpv is not None:
             self.fpv.add(obs.rgb, obs.depth_m,

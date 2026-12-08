@@ -658,11 +658,34 @@ def perception_markers(env: RaceVecEnv, w: int) -> list:
     return out
 
 
+def finish_actions(env: RaceVecEnv, actions):
+    """The network's actions (n, 4), with the worlds past the last window flown by
+    FinalRacer.last_leg_command instead, as policy.RLRacer flies them."""
+    import race_obs
+    from policy import body_to_world, world_to_body
+    a = np.array(actions, float)
+    p, v, yaw = env._states()
+    for w, racer in enumerate(env.racers):
+        if racer.scripted is None:
+            racer.z_target = float(env.commanders[w].altitude_sp)   # fence(): the height commanded so far
+        state = env._policy_state(w, p, v, yaw)
+        out = racer.last_leg_command(state)
+        if out is None:
+            v_body, yaw_rate = race_obs.raw_to_command(a[w])
+            racer.note_command(body_to_world(v_body, yaw[w]), yaw_rate, state.t_s)
+        else:                                           # m/s and rad/s -> the env's [-1, 1]
+            a[w, :3] = world_to_body(out[0], yaw[w]) / race_obs.ACTION_SCALE
+            a[w, 3] = out[1] / race_obs.MAX_YAW_RATE
+            racer.t_prev = state.t_s
+    return a
+
+
 def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=None,
              images=None, splat_backend=None, video=None, video_wh=(960, 540), follow=True,
              perception_dir=None, camera_only=False):
     """Fly one episode on each of `worlds` fresh layouts with the mean action; print the
-    race result per world as Wrapper.py would. video: save world view_world's flight
+    race result per world as Wrapper.py would. The race ends at the finish line: past the
+    last window the drone is flown as policy.RLRacer flies it (finish_actions). video: save world view_world's flight
     (offscreen, 15 fps) to this path, .gif, or .mp4 if imageio-ffmpeg is installed; with
     splat images, beside the drone's own splat camera and what it detected (splat_view).
     camera_only: that camera alone, so nothing needs OpenGL (a node without EGL).
@@ -686,7 +709,10 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
         print("trained on the noisy true layout: evaluating with mjx images (--noise to keep it)")
     if splat_backend:
         cfg.splat_backend = splat_backend
-    env = make_env(cfg, PerturbConfig(), RewardConfig(stall_s=0.0))   # the real race: no stall stop
+    env = make_env(cfg, PerturbConfig(),
+                   RewardConfig(stall_s=0.0, finish_at_last_board=False))   # the real race: no stall stop
+    for racer in env.racers:
+        racer.check_last_window = True          # as RLRacer: through its opening, or again
     print("images: %s" % (env.splat.describe() if env.splat is not None
                           else "noise" if env.noise is not None else "mjx"))
     view = view_img = None
@@ -713,15 +739,13 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     step_i = 0
     if watch or video:
         import crazyflow_env as ce
-        # the finish line is not a gate to fly when the course ends at the last board
-        n_gates = N_LEGS - 1 if env.rcfg.finish_at_last_board else N_LEGS
-
         def overlay(t, gates, status, n_det, n_acc):
-            return {"Gates": "%d / %d" % (min(gates, n_gates), n_gates), "Status": status,
+            return {"Gates": "%d / %d" % (gates, N_LEGS), "Status": status,
                     "Time": "%.1f s" % t, "Detections": "%d" % n_det, "Accepted": "%d" % n_acc}
         end_text = None                                # the viewed world's final overlay
     while not over.all():
         a, _, _ = agent.act(obs, deterministic=True)
+        a = finish_actions(env, a)
         step_i += 1
         if rec is not None:
             rec.step_i = step_i
@@ -750,7 +774,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
             racer, t_run = env.racers[view_world], float(env.t[view_world])
             cam = {"paths": False,                      # no reference path: the policy has none
                    "time_s": t_run,
-                   "text": overlay(t_run, int(info["gates"][view_world]), "flying",
+                   "text": overlay(t_run, int(info["gates"][view_world]),
+                                   "flying" if racer.scripted is None else "scripted: " + racer.scripted,
                                    racer.n_detections, racer.n_accepted)}
             if follow:                                 # chase camera: CAM's angles, closer in
                 cam.update(lookat=np.asarray(env.sim.data.states.pos[view_world, 0], float),

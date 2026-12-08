@@ -76,17 +76,26 @@ def advance_legs(racer, p):
     The current leg moves on when the drone crosses its ESTIMATED plane
     (act(): a > 0.02), and its estimate freezes D_COMMIT before the opening
     (follow_leg()). Sets racer.mode (search / approach / through / done), which
-    _find_opening() checks. Returns the leg now flown to, or None when done."""
+    _find_opening() checks. Returns the leg now flown to, or None when done.
+
+    With racer.check_last_window (flight and --eval, never training) the last window
+    before the finish only counts when crossed inside its opening: otherwise the racer
+    stays on it, with racer.missed_at set (FinalRacer.last_leg_command flies it again)."""
     rm = _racer_mod()
+    check = racer.check_last_window
     while racer.next_leg is not None:
         e = racer.estimate(racer.leg)
         a = e.along(p)
         if racer.next_leg.kind != "finish" and a > -rm.D_COMMIT:
             e.frozen = True
         if a > 0.02:
+            if check and racer.missed_last_window(e, p):
+                break
             racer.leg += 1
             continue
         break
+    if check:
+        racer.p_last = np.array(p, float)
     leg = racer.next_leg
     if leg is None:
         racer.mode = "done"
