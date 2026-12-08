@@ -686,13 +686,15 @@ class P5CourseEnv:
     def _place_drones(self, mask):
         st = self.sim.data.states
         pos, quat = np.array(st.pos), np.array(st.quat)
+        vel, ang = np.array(st.vel), np.array(st.ang_vel)
         for w in np.flatnonzero(mask):
             lay = self.layouts[w]
             pos[w, 0] = lay.start
             quat[w, 0] = Rotation.from_euler("z", lay.start_yaw).as_quat()
-        zeros = jnp.zeros_like(st.vel)
+            vel[w, 0] = 0.0                             # these worlds only: the rest are in flight
+            ang[w, 0] = 0.0
         self.sim.data = self.sim.data.replace(states=st.replace(
-            pos=jnp.asarray(pos), quat=jnp.asarray(quat), vel=zeros, ang_vel=jnp.zeros_like(st.ang_vel)))
+            pos=jnp.asarray(pos), quat=jnp.asarray(quat), vel=jnp.asarray(vel), ang_vel=jnp.asarray(ang)))
         self._mark_unsynced()
 
     def place_drones(self, worlds, positions, yaws):
