@@ -22,14 +22,13 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 "$PY" -c "import jax; print('jax', jax.__version__, jax.devices())" || true
 # Reward, Swift-style (Kaufmann et al. 2023): progress dominates, no per-window bonus,
 # a small facing term, a crash that costs a real share of the return, and a small
-# charge for jerky flight (acceleration and action change: ~5-10% of progress). Random starts
-# never fall below 25%, and half of them are placed before the unknown window, the
-# turnaround behind it, or the first gate back, where the racer crashes most.
+# charge for jerky flight (acceleration and action change: ~5-10% of progress). Every
+# drone starts at the beginning of the course (no --random_start).
 # Stopping is a failure as costly as a crash: a stall (3 s without getting 0.3 m
 # closer to the next opening) or running out of time pays the crash penalty.
 # Arguments given to sbatch ("$@") come last and override any of these.
 REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty -2.0 --crash_clearance 0.06 --align_weight 0 --look_penalty -10 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_penalty -300 --slow_penalty -.75 --timeout_as_failure"
-STARTS="--random_start --random_start_min_prob 0 --random_start_prob 1.00"
+STARTS=""
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
 NOISE=""
@@ -38,9 +37,9 @@ NOISE=""
 # 0 -> full (learn to pass the gates first, then fly smoothly), the crash penalty -50 -> -300.
 # best.pkl is then chosen by race points, not return. The close-call penalty goes 0 -> full.
 # Curriculum: the courses start with the windows on one straight line, close together, and
-# once a drone has flown a whole course spread out to the real layout and its full --shift
-# and --yaw, faster the more drones finish (--curriculum_steps: at 100%). Half the courses are
-# mirrored throughout. Until the full difficulty, best.pkl is just the latest.
+# spread out to the real layout and its full --shift and --yaw, one of 20 stages each time
+# every drone has flown the whole course (--curriculum_pass: a smaller share). Half the courses
+# are mirrored throughout. Until the full difficulty, best.pkl is just the latest.
 # Looking: windows move up to 0.3 m / 20 deg from the map (--shift/--yaw, race day's
 # P5_MAP_JITTER test), so flying on the map alone misses; detections are noisier far
 # away and seen obliquely, and are blended by locate() (LayoutNoise), so nearer, squarer, more
@@ -49,7 +48,7 @@ NOISE=""
 # facing term, --align_weight 0). It only pays once a window is in view, so --look_penalty
 # charges up to 2 a frame the next window goes undetected because the camera
 # points to its side or the drone flies too far above or below it.
-SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --curriculum_start 0 --curriculum_steps 10000000 --mirror_prob 0.5"
+SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --curriculum_start 0 --curriculum_stages 20 --curriculum_pass 1.0 --mirror_prob 0.5"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"

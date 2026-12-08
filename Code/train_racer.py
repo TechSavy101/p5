@@ -118,10 +118,11 @@ class PPOConfig:
     reward_ramp_steps: int = 0              # 0: total_steps
     # curriculum: the course's difficulty, 0 (the windows on one straight line, close together,
     # never moved) to 1 (the training map, PerturbConfig's full randomness). It starts at
-    # curriculum_start, held until a drone first flies a whole course, then rises in
-    # proportion to the completion rate (next_difficulty). None: always 1
+    # curriculum_start and goes up one of curriculum_stages equal stages after an update by which
+    # every drone has flown the whole course at the current one (class Curriculum). None: always 1
     curriculum_start: Optional[float] = None
-    curriculum_steps: int = 0               # env steps from 0 to 1 at 100% completion (0: a third of total_steps)
+    curriculum_stages: int = 20
+    curriculum_pass: float = 1.0            # the share of the drones that must have (1: every one)
     log_std_decay_steps: int = 0            # ... over this many env steps, then held (0: total_steps)
     seed: int = 0
     max_time_s: float = 20.0
@@ -388,12 +389,35 @@ def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int) -> RewardC
     return dc_replace(final, **{k: v0 + f * (getattr(final, k) - v0) for k, v0 in sched.items()})
 
 
-def next_difficulty(cfg: PPOConfig, difficulty: float, completion: float, steps: int) -> float:
-    """The curriculum's difficulty after `steps` more env steps at this completion rate (0-1):
-    it rises by steps / cfg.curriculum_steps (a third of cfg.total_steps when 0) x the rate,
-    to at most 1, and never falls."""
-    span = cfg.curriculum_steps if cfg.curriculum_steps > 0 else cfg.total_steps / 3
-    return min(1.0, difficulty + completion * steps / max(span, 1))
+class Curriculum:
+    """The course's difficulty. A drone has passed the current stage while its latest
+    whole-course flight on it (begun before the first window, no legs credited) finished;
+    failing the next one takes that back. Once the share cfg.curriculum_pass of the drones
+    has, update() goes up a stage and every drone starts over. It never goes down."""
+
+    def __init__(self, cfg: PPOConfig, difficulty: Optional[float] = None):
+        self.cfg = cfg
+        self.difficulty = cfg.curriculum_start if difficulty is None else float(difficulty)
+        self.stage = 0                                  # counts the raises
+        self.flying = np.zeros(cfg.worlds, int)         # the stage each drone's course was drawn at
+        self.passed = np.zeros(cfg.worlds, bool)
+
+    def ended(self, w: int, whole: bool, complete: bool):
+        """Drone w's episode ended; its next course is drawn at the current stage."""
+        if whole and self.flying[w] == self.stage:
+            self.passed[w] = complete
+        self.flying[w] = self.stage
+
+    def update(self) -> bool:
+        """After a rollout: go up a stage if enough drones have passed this one."""
+        if self.difficulty >= 1.0 or self.passed.mean() < self.cfg.curriculum_pass:
+            return False
+        self.difficulty = min(1.0, self.difficulty + 1.0 / self.cfg.curriculum_stages)
+        if self.difficulty > 1.0 - 1e-9:
+            self.difficulty = 1.0
+        self.stage += 1
+        self.passed[:] = False
+        return True
 
 
 def course_at(full: PerturbConfig, difficulty: float) -> PerturbConfig:
@@ -422,15 +446,12 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
         d = agent.load(resume)
         done_steps = int(d.get("steps", 0))
         print("resumed %s at %d steps" % (resume, done_steps))
-    curriculum = cfg.curriculum_start is not None
-    difficulty, unlocked = (cfg.curriculum_start if curriculum else 1.0), False
-    if resume and curriculum:                       # carry on where a curriculum run was
-        difficulty, unlocked = d.get("difficulty", difficulty), d.get("unlocked", False)
-    full_runs = []                                  # the last 200 episodes flown from before the first
-                                                    # window (no legs credited): did they finish?
+    cur = None
+    if cfg.curriculum_start is not None:            # resumed: carry on where a curriculum run was
+        cur = Curriculum(cfg, d.get("difficulty") if resume else None)
     env = make_env(cfg, perturb, reward)            # built for the full difficulty ...
-    if curriculum:
-        env.set_perturb(course_at(perturb, difficulty))     # ... its first courses are this hard
+    if cur:
+        env.set_perturb(course_at(perturb, cur.difficulty))     # ... its first courses are this hard
     print(env.splat.describe() if env.splat is not None
           else "no images: true layout + noise %s" % (env.noise,) if env.noise is not None
           else "mjx images: depth only, %d px wide" % cfg.depth_width)
@@ -475,9 +496,9 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             t0 = time.time()
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 env.random_start_prob = random_start_prob(cfg, done_steps)
-            if curriculum:                              # how hard this rollout's new courses are
-                env.set_perturb(course_at(perturb, difficulty))
-            flown = difficulty                          # (it rises below, for the next rollout)
+            flown = cur.difficulty if cur else 1.0      # how hard this rollout's new courses are
+            if cur:
+                env.set_perturb(course_at(perturb, flown))
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
             if sched:                                   # this rollout's reward weights
@@ -508,8 +529,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                                    int(info["gates"][w] - info["start_gate"][w]),
                                    info["reward_terms"][w].copy(), bool(info["stalled"][w]),
                                    int(info["gates"][w])))
-                    if info["start_gate"][w] == 0:
-                        full_runs.append(bool(info["complete"][w]))
+                    if cur:
+                        cur.ended(w, info["start_gate"][w] == 0, bool(info["complete"][w]))
                     ep_ret[w] = 0.0
                     n_ep += 1
                 obs, priv = obs2, info["critic_obs"]
@@ -521,12 +542,9 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             update += 1
             fps = T * N / (time.time() - t0)
             recent = recent[-200:]
-            full_runs = full_runs[-200:]
-            full_rate = float(np.mean(full_runs)) if full_runs else 0.0
-            if curriculum:
-                unlocked = unlocked or any(full_runs)
-                if unlocked:
-                    difficulty = next_difficulty(cfg, difficulty, full_rate, T * N)
+            n_passed = int(cur.passed.sum()) if cur else 0
+            raised = cur.update() if cur else False     # harder courses from the next rollout on
+            extra = {"steps": done_steps, "difficulty": cur.difficulty if cur else 1.0}
             R = np.array([e[0] for e in recent]) if recent else np.zeros(1)
             P = np.array([e[1] for e in recent]) if recent else np.zeros(1)
             comp = np.array([e[3] for e in recent]) if recent else np.zeros(1)
@@ -555,16 +573,15 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 print("          random starts now %.1f%%" % (100 * env.random_start_prob))
-            if curriculum:
+            if cur:
                 c = env.env.cfg
-                print("          course difficulty %.1f%% (%s): shift %.3f m, dz %.3f m, yaw %.1f deg, mirrored %.0f%%"
-                      % (100 * flown, "whole courses finished %.0f%%" % (100 * full_rate) if unlocked
-                         else "held until a drone finishes a whole course",
+                print("          course difficulty %.1f%% (%d of %d drones through%s): shift %.3f m, dz %.3f m, yaw %.1f deg, mirrored %.0f%%"
+                      % (100 * flown, n_passed, N, ", now %.1f%%" % (100 * cur.difficulty) if raised else "",
                          c.shift_m, c.dz_m, c.yaw_deg, 100 * c.mirror_prob))
             if sched:
                 print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
-            agent.save(os.path.join(run_dir, "latest.pkl"), {"steps": done_steps, "difficulty": difficulty, "unlocked": unlocked})
+            agent.save(os.path.join(run_dir, "latest.pkl"), extra)
             # best: the highest mean return of the last 200 episodes (every reward term), or
             # with best_by="points" the most points, then the fastest finishes
             if recent:
@@ -572,7 +589,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                        else P.mean() - (0.01 * ft.mean() if len(ft) else 1.0))
                 if key > best or flown < 1.0:           # courses still getting harder: scores do not
                     best = key if flown >= 1.0 else -np.inf   # compare yet, so best.pkl is just the latest
-                    agent.save(os.path.join(run_dir, "best.pkl"), {"steps": done_steps, "difficulty": difficulty, "unlocked": unlocked})
+                    agent.save(os.path.join(run_dir, "best.pkl"), extra)
     finally:
         fh.close()
         env.close()
@@ -803,12 +820,13 @@ def main(argv=None):
                          "(default 0: --steps), then hold")
     ap.add_argument("--curriculum_start", type=float, default=None,
                     help="start on easy courses: difficulty 0 is the windows on one straight line, close "
-                         "together; 1 the real layout with the full --shift, --yaw and --dz. Held at "
-                         "this value until a drone first flies a whole course, then rises in proportion to "
-                         "the completion rate (default: always 1)")
-    ap.add_argument("--curriculum_steps", type=float, default=0,
-                    help="with --curriculum_start: env steps from difficulty 0 to 1 if every drone "
-                         "finished; half as fast at 50%% (default 0: a third of --steps)")
+                         "together; 1 the real layout with the full --shift, --yaw and --dz. It goes up a stage "
+                         "each time every drone has flown the whole course (default: always 1)")
+    ap.add_argument("--curriculum_stages", type=int, default=PPOConfig.curriculum_stages,
+                    help="with --curriculum_start: equal stages from difficulty 0 to 1")
+    ap.add_argument("--curriculum_pass", type=float, default=PPOConfig.curriculum_pass,
+                    help="with --curriculum_start: the share (0-1) of the drones whose latest whole-course "
+                         "flight at this stage must have finished to go up one (1: every drone)")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
@@ -929,7 +947,8 @@ def main(argv=None):
                     align_weight_start=a.align_weight_start,
                     close_call_penalty_start=a.close_call_penalty_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
-                    curriculum_start=a.curriculum_start, curriculum_steps=int(a.curriculum_steps),
+                    curriculum_start=a.curriculum_start, curriculum_stages=a.curriculum_stages,
+                    curriculum_pass=a.curriculum_pass,
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
                     noise_jitter_per_m=a.noise_jitter_per_m, noise_jitter_yaw_per_m_deg=a.noise_jitter_yaw_per_m,
@@ -939,6 +958,8 @@ def main(argv=None):
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
     if a.curriculum_start is not None and not 0.0 <= a.curriculum_start <= 1.0:
         ap.error("--curriculum_start goes from 0 to 1")
+    if a.curriculum_stages < 1 or not 0.0 < a.curriculum_pass <= 1.0:
+        ap.error("--curriculum_stages is at least 1, --curriculum_pass over 0 and at most 1")
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
     if cfg.random_start:
