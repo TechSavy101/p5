@@ -10,3 +10,6 @@ __pycache__
 racer*
 gate*
 random_envs/
+# RLRacer needs its exported network
+!Code/weights/
+!Code/weights/racer.npz
