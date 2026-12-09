@@ -32,6 +32,8 @@ re-exports it, so both names fly the same class):
 
     python3 Code/Wrapper.py                                    # simulator (default policy:FinalRacer)
     tools/fly.py ... --policy policy:FinalRacer                # on the drone
+    python3 Code/Wrapper.py --policy policy:RLRacer            # the RL version (class RLRacer,
+                                                               # needs Code/weights/racer.npz)
 
   perception   One detector for every leg (perception.py, ApertureFinder): our
                P4 gap finder rebuilt on the metric depth P5 gives us. Depth ->
@@ -49,12 +51,15 @@ re-exports it, so both names fly the same class):
                drone through the window's pre-point, centre and exit, rebuilt
                every tick, followed by pure pursuit with a speed profile
                (cruise / bend / braking limits, acceleration and jerk caps).
-               Spline + speed-profile idea from Group 3's P5 (course repo).
+               Spline + speed-profile idea from Group3_p5 (public course repo).
+  board guard  A barrier on every command near the window just flown and the one
+               ahead: off the opening's axis the drone may not reach the board
+               (board_guard()). This is what lets it fly at the 1.5 m/s envelope.
   flight box   The drone's geofence (x -0.50..5.25, y -1.20..1.20, z 0..1.80 m)
                lands it if it leaves. Waypoints are kept 0.30 m inside it, and
                fence() cuts every command's speed towards a face it is close to.
   modes        search (window not yet seen; stop and sweep the yaw if still
-               blind at its pre-point) -> approach (seen) -> through (frozen,
+               blind at its pre-point, 1.10 m out for the unknown window) -> approach (seen) -> through (frozen,
                committed) -> next leg; turn behind the unknown window; finish;
                done. The same mode names as the TODO list in act().
   control      Our P2b position PID (control.py) holds position when hovering;
@@ -88,21 +93,27 @@ FOV_X_DEG = 60.656255852364644         # fixed: the drone camera's field of view
 # speeds. P5_SPEED_SCALE=0.5 halves every speed: fly the real drone slowly
 # first, then raise it as the runs stay clean (the race page, section 7.2, tip 10)
 SPEED = float(os.environ.get("P5_SPEED_SCALE", "1.0"))
-V_CRUISE = 1.00 * SPEED                 # m/s between windows, window located (the
-                                        # stack's envelope: 1.0 m/s horizontal, as in our P3)
-V_GATE = 0.90 * SPEED                   # m/s from 0.8 m before a window to just past it
-V_UNLOCKED = 0.40 * SPEED               # m/s while the next window has not been seen yet
-A_MAX = 1.5 * max(SPEED, 0.5)           # m/s^2, how fast the commanded velocity may change
-A_LAT = 1.3 * max(SPEED, 0.5)           # m/s^2, sideways acceleration allowed in bends
-J_MAX = 8.0                             # m/s^3 jerk limit: S-curve speed profile (None: trapezoid)
+V_CRUISE = 1.50 * SPEED                 # m/s between windows, window located
+V_GATE = 1.50 * SPEED                   # m/s from 0.8 m before a window to just past it
+                                        # (the board guard, not this cap, keeps it off the boards)
+V_UNLOCKED = 0.80 * SPEED               # m/s while the next window has not been seen yet
+A_MAX = 3.0 * max(SPEED, 0.5)           # m/s^2, how fast the commanded velocity may change
+A_LAT = 3.0 * max(SPEED, 0.5)           # m/s^2, sideways acceleration allowed in bends
+J_MAX = 20.0                            # m/s^3 jerk limit: S-curve speed profile (None: trapezoid)
 VZ_MAX = 0.50                           # m/s vertical
+# the runtime's envelope (splat_hitl Limits): 1.5 m/s horizontal, 0.6 m/s vertical,
+# 90 deg/s yaw, altitude 0.10-1.80 m. FinalRacer's commands stay just inside it.
+V_CMD_MAX = 1.45                        # m/s, horizontal speed of any FinalRacer command
 K_LAT = 1.2                             # 1/s, pull onto the window's axis on the run-in
 LAT_OK = 0.04                           # m off the axis: full speed through the window
 LAT_SLOW = 0.20                         # m: speed falls to 35% this far beyond LAT_OK
 CORR_MAX = 0.30                         # m/s, cap on that pull
 YAW_RATE_MAX = 1.5                      # rad/s (the runtime caps 90 deg/s = 1.57)
 YAW_ACC_MAX = 5.0                       # rad/s^2, smooths the yaw command
-TURN_EXIT_DEG = 80.0                    # leave the about-turn this close to facing back
+TURN_EXIT_DEG = 180.0                   # leave the about-turn once slow, whatever the heading:
+                                        # the run back needs no camera to start (the
+                                        # windows were measured on the way out)
+EARLY_YAW = True                        # once a window is committed, turn the camera to the next
 # geometry of each leg, all along the window's normal (negative = before it)
 D_PRE = {"racing": 0.55, "unknown": 0.70, "unknown_back": 0.45}   # straight run-in, m
 D_PRE_MIN = 0.40                        # the run-in is never shorter than this
@@ -135,6 +146,14 @@ RETRY_OUT_M = 0.08                      # ... passing its side this much further
 RETRY_BOX_M = 0.15                      # ... and this far inside the flight box
 RETRIES_MAX = 2                         # times it is flown again before giving up and hovering
 V_JUMP_MAX = 1.0                        # m/s: a measured velocity further than this from the command is bad
+# the board guard (board_guard()): a barrier on every command near the window
+# just flown and the one being flown to, so going fast never means touching a board
+R_DRONE_M = 0.10                        # drone radius (props) + a margin, m
+R_OPEN_DEFAULT = {"racing": 0.22, "unknown": 0.15}   # opening's inscribed radius until measured, m
+GUARD_STOP_M = 0.15                     # off the opening's axis, stop this far from the board's plane
+GUARD_PREV_M = 0.30                     # past a board, get at least this far from it before turning
+GUARD_PUSH_MAX = 0.6                    # m/s, the most the guard pushes away from a board
+K_GUARD = 3.0                           # 1/s: allowed speed towards a board = K_GUARD x distance left
 D_EXIT_MIN = 0.20                       # an exit point is never closer than this past a window
 D_PRE_BOX_MIN = 0.25                    # a run-in shortened by the box is never shorter than this
 # estimate fusion
@@ -147,6 +166,9 @@ CONFIRM_PER_M = 0.04                    # ... this + this per metre of range (in
 CONFIRM_DEG = 10.0                      # ... and their normals within this
 BACK_SHIFT_MAX = 0.12                   # run back: max move of the outbound measurement, m
 SCAN_S = 6.0                            # seconds of yaw sweep before flying on the prior alone
+D_LOOK_UNKNOWN = 1.10                   # unknown window still unseen: stop and look from this far
+                                        # out (closer, the frame cuts its irregular hole, and
+                                        # perception does not trust a cut irregular hole)
 
 
 # --------------------------------------------------------------------------- #
@@ -246,9 +268,10 @@ class Estimate:
             with it before it replaces the map (locate()); None: no such detection
     detections  detections actually folded into c (hits can also be set by hand,
             e.g. "flying on the prior"); 0: c is still the prior
+    r       the opening's inscribed radius, m (None until a detection)
     """
 
-    def __init__(self, centre, normal, hits=0, anchor=None):
+    def __init__(self, centre, normal, hits=0, anchor=None, r=None):
         self.c = np.asarray(centre, float).copy()
         self.n = horiz_unit(normal)
         self.hits = int(hits)
@@ -256,6 +279,7 @@ class Estimate:
         self.frozen = False
         self.pending = None
         self.detections = 0
+        self.r = r                  # the opening's inscribed radius (m), from detections
 
     def agrees(self, c1, n1, c2, n2, tol_m):
         """Do two detections (centre, horizontal normal) measure the same opening: centres
@@ -400,7 +424,7 @@ class FinalRacer(Policy):
             j = next(k for k, l in enumerate(self.race.legs) if l.name == front)
             if j in self.est and self.est[j].hits > 0:
                 f = self.est[j]                     # what we measured on the way out
-                e = Estimate(f.c, -f.n, hits=HITS_LOCK, anchor=f.c)
+                e = Estimate(f.c, -f.n, hits=HITS_LOCK, anchor=f.c, r=f.r)
             else:                                   # never seen it: fall back on the map
                 c, n = self.priors[front]
                 e = Estimate(c, -np.asarray(n), hits=0)
@@ -538,6 +562,10 @@ class FinalRacer(Policy):
             a = max(0.25, 1.0 / (e.hits + 1))                   # running average, never below 25%
             e.c = (1 - a) * e.c + a * cd
             e.n = horiz_unit((1 - a) * e.n + a * nd)
+        # the opening's size, for the board guard: running average of the circles
+        r_det = float(det.get("radius_m", 0.0))
+        if r_det > 0.0 and e.anchor is None:
+            e.r = r_det if e.r is None else 0.7 * e.r + 0.3 * r_det
         e.hits += 1
         e.detections += 1
         self.n_accepted += 1
@@ -671,6 +699,54 @@ class FinalRacer(Policy):
         self.shaper.v_prev = np.asarray(out, float)
         self.shaper.a_prev = np.zeros(3)
         return out
+
+    def _guard_one(self, v, p, e, kind, approaching):
+        """One board's barrier on velocity v (see board_guard)."""
+        a = e.along(p)
+        lat = float(np.linalg.norm(e.lateral(p)))
+        r_open = e.r if e.r is not None else R_OPEN_DEFAULT.get(kind, 0.15)
+        tube = max(r_open - R_DRONE_M, 0.04)                # where the drone's centre may cross
+        vn = float(v @ e.n)                                 # speed along the window's normal
+        if approaching:
+            # before the board: off the tube, the speed towards it falls to zero
+            # GUARD_STOP_M before its plane
+            if a < 0.0 and lat > tube:
+                lim = K_GUARD * max(-a - GUARD_STOP_M, 0.0)
+                if vn > lim:
+                    v = v + e.n * (lim - vn)
+        else:
+            # past the board and off its opening: move away until GUARD_PREV_M
+            # clear of it, and never head back faster than the distance allows
+            # (at speed, the turn to the next window would otherwise swing the
+            # drone sideways along the board's back, or back into it)
+            if 0.0 < a < 1.0 and lat > tube:
+                lim = min(K_GUARD * (GUARD_PREV_M - a), GUARD_PUSH_MAX)
+                if vn < lim:
+                    v = v + e.n * (lim - vn)
+        return v
+
+    def board_guard(self, v_world, state):
+        """(ours) A barrier on every command around the two boards that matter:
+        the window just flown (the drone may not head back towards it while near
+        it) and the window being flown to (away from the tube through its opening,
+        the speed towards it falls to zero GUARD_STOP_M before its plane). The
+        tube is the opening's inscribed radius (measured by perception) minus the
+        drone's radius, so the drone can only reach the plane where it fits.
+        Lets the path follower go fast without being the last line of defence.
+        The path follower is told, so its next command starts from here."""
+        p = np.asarray(state.position_m, float)
+        v = np.asarray(v_world, float).copy()
+        leg = self.next_leg
+        if leg is not None and leg.kind != "finish" and self.leg in self.est:
+            v = self._guard_one(v, p, self.est[self.leg], leg.kind, approaching=True)
+        if self.leg > 0 and (self.leg - 1) in self.est:
+            prev = self.race.legs[self.leg - 1]
+            same_board = leg is not None and prev.name.replace("_back", "") == leg.name.replace("_back", "")
+            if prev.kind != "finish" and not same_board:
+                v = self._guard_one(v, p, self.est[self.leg - 1], prev.kind, approaching=False)
+        if not np.allclose(v, v_world):
+            self.shaper.v_prev = v.copy()
+        return v
 
     def fence(self, v_world, state):
         """(ours) The flight-box fence, applied to every velocity command.
@@ -849,12 +925,18 @@ class FinalRacer(Policy):
             locked = e.hits >= HITS_LOCK
             a = e.along(p)
 
-            if not locked and -a < self.pre_distance(self.leg, e) + 0.05:
-                # still blind at the run-in: stop at the pre-point, sweep the yaw
+            d_look = self.pre_distance(self.leg, e)
+            if leg.kind == "unknown" and not leg.back:
+                d_look = max(d_look, D_LOOK_UNKNOWN)            # ours: see all of it
+            if not locked and -a < d_look + 0.05:
+                # still blind at the run-in: stop at the pre-point (the look
+                # point, for the unknown window), sweep the yaw
                 if self.scan_t0 is None:
                     self.scan_t0 = t
                     self.log(state, "%s not seen yet: stopping to look" % leg.name)
                 pts, tans = self.waypoints(self.leg, e, p, through=False)
+                if d_look > self.pre_distance(self.leg, e) + 1e-6:
+                    pts, tans = [clamp_box(e.c - d_look * e.n)], [e.n.copy()]
                 if pts:
                     path = build_path(p, self.shaper.v_prev, pts[-1:], tans[-1:])
                     v_world = self.shaper.command(path, p, V_UNLOCKED, t, stop_at_end=True)
@@ -867,8 +949,17 @@ class FinalRacer(Policy):
             else:
                 self.scan_t0 = None
                 v_world = self.follow_leg(leg, e, state)
+                nxt_leg = self.race.legs[self.leg + 1] if self.leg + 1 < len(self.race.legs) else None
                 if leg.kind == "finish":
                     yaw_des = heading(leg.normal)
+                elif e.frozen and nxt_leg is not None and EARLY_YAW:
+                    # committed: this window needs the camera no more, so start
+                    # turning to the next one now (behind the unknown window this
+                    # starts the about-turn before the drone even gets there)
+                    e_n = self.estimate(self.leg + 1)
+                    yaw_des = heading(e_n.n) if nxt_leg.kind == "finish" or \
+                        (nxt_leg.name.replace("_back", "") == leg.name.replace("_back", "")) \
+                        else heading(e_n.c + LOOK_BEYOND * e_n.n - p)
                 else:
                     # look at a point past the window: towards it from afar,
                     # square with it close in (keeps it in view all the way)
@@ -914,7 +1005,12 @@ class FinalRacer(Policy):
         elif self.mode == "done":
             v_world = self.brake(state)                         # stop, then hover where we are
 
+        v_world = self.board_guard(v_world, state)              # never into a board
         v_world = self.fence(v_world, state)                    # never out of the flight box
+        h = math.hypot(v_world[0], v_world[1])                  # the runtime's speed envelope
+        if h > V_CMD_MAX:
+            v_world = v_world.copy()
+            v_world[:2] *= V_CMD_MAX / h
         yaw_rate = self.yaw_command(yaw, yaw_des, t)
         self.t_prev = t
         ######## END TODO ########
