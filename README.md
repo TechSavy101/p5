@@ -1,24 +1,39 @@
-# P5: The Final Race (Group N)
+# P5: The Final Race (Group 3)
 
-A classical stack built from our Projects 2b–4: the training map as a prior, a
-depth-based opening detector (our P4 gap finder, now fed the metric depth P5
-gives us), a fused estimate per window, and a smooth path through every window
-that the drone follows without stopping (spline and speed-profile ideas from
-Group 3's P5 in the course's public repo). No learning, so there are no weights
-and no training code.
+Two policies share one perception and estimation stack:
 
-In our simulator runs (CPU renders of the training splat, the official
-collision map, the drone's geofence, a 0.25 s velocity-lag model of the drone)
-it scores 100/100 in about 22 s, also with every window moved by up to 0.4 m
-and 25°.
+* **`policy:FinalRacer`** (the default): classical, built from our Projects
+  2b–4: the training map as a prior, a depth-based opening detector (our P4
+  gap finder, now fed the metric depth P5 gives us), a fused estimate per
+  window, and a smooth path through every window that the drone follows
+  without stopping (spline and speed-profile ideas from the public
+  RBE595_Hands_On_Aerial_Robotics repo's `Group3_p5`, a previous year's
+  group).
+* **`policy:RLRacer`**: the same perception and estimates, with a PPO network
+  (`train_racer.py`) choosing the velocity and yaw rate instead of the path
+  follower. See [Reinforcement learning](#reinforcement-learning-rlracer).
+
+FinalRacer, in our simulator runs (CPU renders of the training splat, the
+official collision map, the drone's geofence), scores 100/100:
+
+| drone model | time |
+|---|---|
+| follows commands exactly (as the course's Wrapper sim does) | 12.5 s |
+| same, every window moved in the map by up to 0.4 m and 25° | 12.9 s |
+| 0.25 s velocity lag (with and without the moved windows) | 17–18 s |
+| the real drone's measured response (`SYSID_RESULTS.md`: 0.15 s lag + 0.2 s delay) | 21.2 s |
+| same, `P5_SPEED_SCALE=0.6` | 24.8 s |
+
+On the real drone, start with `P5_SPEED_SCALE=0.6` and step up.
 
 ## Submission tree
 
 ```
-p5_GroupN/
+p5_Group3/
 ├── Code/
 │   ├── Wrapper.py            the file to run: the starter's, default --policy set to policy:FinalRacer
-│   ├── policy.py             FinalRacer: the starter's policy_template.py with the TODOs filled
+│   ├── policy.py             FinalRacer: the starter's policy_template.py with the TODOs filled;
+│   │                         RLRacer: FinalRacer with the PPO network for the motion
 │   ├── perception.py         ApertureFinder: the depth gap finder (our P4 one, rebuilt on depth)
 │   ├── control.py            our P2b position PID and P3 yaw controller (unchanged from P4)
 │   ├── trajectory.py         smooth path through the windows + speed profile
@@ -26,15 +41,26 @@ p5_GroupN/
 │   ├── check_perception.py   runs perception on render_views.py output (testing)
 │   ├── course_map.py         the starter's, unchanged: the training map
 │   ├── fpv.py                the starter's, unchanged: the FPV recorder
-│   └── policy_template.py    re-exports policy.py, so starter commands naming it still work
+│   ├── policy_template.py    re-exports policy.py, so starter commands naming it still work
+│   ├── perception_debug.py   perception debugging views (testing)
+│   │   (RL: RLRacer and its training)
+│   ├── race_obs.py           the network's observation and action, and RacerNet (numpy inference)
+│   ├── rl_race_env.py        the training environment (vectorised race, rewards)
+│   ├── train_racer.py        PPO training and --eval
+│   ├── crazyflow_env.py      drone dynamics for training
+│   ├── hover_dynamics.py     velocity-response model used in training
+│   ├── splat_worlds.py, splat_view.py, unknown_panel.json   training worlds and renders
+│   ├── *.sbatch              Turing jobs: training, evaluation, sim runs
+│   └── weights/racer.npz     the trained network (tools/export_racer.py), needed by RLRacer only
 ├── Report.pdf
 ├── FPVVideo.mp4
 ├── RunVideo.mp4
 └── README.md
 ```
 
-All paths are relative. No weights, data, scene or starter files beyond the
-three the code imports (`Wrapper.py`, `course_map.py`, `fpv.py`).
+All paths are relative. No data, scene or starter files beyond the three the
+code imports (`Wrapper.py`, `course_map.py`, `fpv.py`); the only weights are
+RLRacer's `weights/racer.npz`.
 
 ## Run it
 
@@ -43,7 +69,7 @@ Keep the starter pack next to this folder, named `p5_starter`:
 ```
 ~/rbe595/
 ├── p5_starter/        the starter pack (scene/, tools/, p5_contract.json)
-└── p5_GroupN/         this folder
+└── p5_Group3/         this folder
 ```
 
 (Or point to it from anywhere: `--pack PATH` or `export P5_PACK=PATH`.)
@@ -96,7 +122,7 @@ The camera resolution is the contract's (`tools/make_contract.py`, default
 ## Check perception alone
 
 ```bash
-cd ../p5_starter && python3 tools/render_views.py --cpu --out ../p5_GroupN/views && cd -
+cd ../p5_starter && python3 tools/render_views.py --cpu --out ../p5_Group3/views && cd -
 python3 Code/check_perception.py --views views
 ```
 
@@ -163,12 +189,13 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   most 0.12 m.
 * **Fusion.** A detection is kept if its normal is within 40° of the estimate
   and its centre within 0.55 m (first detection) or 0.25 m (locked) of it.
-  If the image frame cuts the hole on one side, only the other axis is used.
-  The map is replaced only when two detections agree (centres within
-  0.08 m + 0.04 m per metre of range, normals within 10°): it is replaced by
-  their average. Until then the first one waits, and one that disagrees takes
-  its place. After that, a running average with weight max(0.25, 1/(n+1)). Locked after 2 detections,
-  frozen 0.30 m before the opening.
+  If the image frame cuts the hole, perception says which image axes it still
+  trusts (`_clip_trust`: a cut axis never; the other only if the visible hole
+  is a rectangle whose centroid a further crop does not move), and only those
+  are used. The map is replaced only when two detections agree (centres
+  within 0.08 m + 0.04 m per metre of range, normals within 10°), by their
+  average. After that, a running average with weight max(0.25, 1/(n+1)).
+  Locked after 2 detections, frozen 0.30 m before the opening.
 
 ### Motion (`policy.py`: `follow_leg()`, `trajectory.py`)
 
@@ -181,17 +208,26 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   pulled in to as little as 0.40 m so that it stays 0.30 m past the board just
   flown through (the course zig-zags).
 * **Speed.** Pure pursuit on the path (the command points at a point 0.2–0.55 m
-  ahead along it), at min(cruise 1.0 m/s, 0.9 m/s near a window, 0.4 m/s
+  ahead along it), at min(cruise 1.5 m/s, also near a window, 0.8 m/s
   while the next window has not been seen, the bend limit √(a_lat/κ) with
-  a_lat = 1.3 m/s², and braking limits so every bend and stop ahead can still
-  be made). An S-curve profile: the acceleration chases the speed error, is
-  capped at 1.5 m/s², and may itself change by at most 8 m/s³ (jerk limit).
+  a_lat = 3 m/s², and braking limits so every bend and stop ahead can still
+  be made), never above the runtime's 1.5 m/s envelope (commands are capped
+  at 1.45 m/s). An S-curve profile: the acceleration chases the speed error, is
+  capped at 3 m/s², and may itself change by at most 20 m/s³ (jerk limit).
+* **Board guard.** Near a window, if the drone is outside the opening's tube
+  (opening radius from the detections minus 0.10 m drone radius), its speed
+  towards the board falls to zero 0.15 m before the board's plane; just past a
+  board it is pushed to 0.30 m clear before it may turn back across it. This
+  is what lets the drone fly fast at the windows.
   Yaw acceleration is capped at 5 rad/s².
 * **Run-in.** Once past the pre-point, a cross-track term (1.2 /s, capped at
   0.3 m/s) pulls the drone onto the window's axis, and the speed drops (to as
   little as 35%) while it is more than 4 cm off it, so it crosses centred.
 * **Yaw.** Looks at a point 1 m beyond the next window: towards the window
-  from afar, square with it close in. Within the runtime's cap (1.5 rad/s).
+  from afar, square with it close in. Once the current window's estimate is
+  frozen, it already turns towards the next one. The about-turn after the
+  unknown window ends as soon as the drone has slowed (the run back uses the
+  windows measured on the way out). Within the runtime's cap (1.5 rad/s).
 * **Flight box.** The drone's own geofence lands it if it leaves
   x −0.50…5.25 m, y −1.20…1.20 m, z 0…1.80 m (Vicon frame). Every waypoint is
   kept 0.30 m inside that box (behind the unknown window the stop point moves
@@ -203,15 +239,42 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   further back, it never came closer than 9 cm to the box.
 * **search fallback.** If a window is still not seen at its pre-point, the
   drone stops there and sweeps the yaw for up to 6 s, then flies on the prior.
+  For the unknown window it stops 1.10 m out instead, where its irregular
+  hole fits in the image whole (cut by the frame, perception rejects it).
 * **turn.** Behind the unknown window it brakes 0.6 m past it, turns round,
-  and carries on once slow and within 80° of facing back.
+  and carries on once slow (it turns on the way back).
 * **finish.** The line is fixed relative to the start: no perception needed.
 
-Ideas taken from Group 3's P5 (the course's public repo): a spline through the
+Ideas taken from `Group3_p5` in the public RBE595_Hands_On_Aerial_Robotics repo: a spline through the
 waypoints instead of point-to-point moves, and trapezoidal speed profiles
 with an acceleration cap tracked with velocity feedforward. We make both
 receding-horizon because our waypoints move as perception refines them, and
 add a jerk limit (S-curve instead of trapezoid).
+
+## Reinforcement learning (`RLRacer`)
+
+```bash
+python3 Code/Wrapper.py --policy policy:RLRacer       # needs Code/weights/racer.npz
+```
+
+Every frame, in the order `rl_race_env.RaceVecEnv` trains it in:
+
+1. leg bookkeeping (`race_obs.advance_legs`): next leg past the estimated
+   plane, frozen 0.30 m before the opening, mode set;
+2. perception and `locate()`, exactly as FinalRacer;
+3. the observation (`race_obs.build_obs`: the estimates in body frame, the
+   last 0.5 s of actions and motion), the network's mean action, scaled to
+   m/s and rad/s;
+4. FinalRacer's flight-box fence on the velocity (a safety layer the network
+   never had in training).
+
+The finish leg is flown by FinalRacer's scripted path (`last_leg_command`):
+training ends at the last board, so the network never saw it. If the last
+window is flown past its side, it goes back and flies it again (twice at
+most). Weights: train on Turing (`train_racer.py`, `*.sbatch`), then
+`python tools/export_racer.py runs/<run>/best.pkl`; or set `P5_RL_WEIGHTS`.
+`SYSID_RESULTS.md` has the real drone's measured velocity response, for the
+training dynamics.
 
 ### Rules
 
@@ -226,7 +289,7 @@ the training map through `course_map.py`. It never reads `state.gate_index`,
   gap by inscribed circle).
 * A. M. Andrew, "Another efficient algorithm for convex hulls in two
   dimensions," 1979 (monotone chain, numpy fallback in `imgops.py`).
-* Group 3, RBE595 Hands-On Aerial Robotics, Project 5 (public course
-  repository): B-spline trajectory through waypoints, trapezoidal velocity
+* `Group3_p5` (a previous year's group), RBE595_Hands_On_Aerial_Robotics
+  public repository: B-spline trajectory through waypoints, trapezoidal velocity
   profiles. Ideas adapted, no code copied.
 * OpenCV (`connectedComponents`, `distanceTransform`, `convexHull`), when installed.
