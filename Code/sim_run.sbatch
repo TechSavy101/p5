@@ -48,7 +48,7 @@ NOISE=""
 # facing term, --align_weight 0). It only pays once a window is in view, so --look_penalty
 # charges up to 2 a frame the next window goes undetected because the camera
 # points to its side or the drone flies too far above or below it.
-SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --curriculum_start 0 --curriculum_stages 20 --curriculum_pass 1.0 --mirror_prob 0.5"
+SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --curriculum_start 0 --curriculum_stages 20 --curriculum_pass 0.85 --mirror_prob 0.5"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"
