@@ -38,7 +38,7 @@ NOISE=""
 # best.pkl is then chosen by race points, not return. The close-call penalty goes 0 -> full.
 # Curriculum: the courses start with the windows on one straight line, close together, and
 # spread out to the real layout and its full --shift and --yaw, one of 20 stages each time
-# every drone has flown the whole course (--curriculum_pass: a smaller share). Half the courses
+# 85% of the drones have flown the whole course (--curriculum_pass). Half the courses
 # are mirrored throughout. Until the full difficulty, best.pkl is just the latest.
 # Looking: windows move up to 0.3 m / 20 deg from the map (--shift/--yaw, race day's
 # P5_MAP_JITTER test), so flying on the map alone misses; detections are noisier far
