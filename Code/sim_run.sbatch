@@ -55,7 +55,8 @@ echo "noise: $NOISE"
 echo "starts: $STARTS"
 # The drone: a new one every episode (hover_dynamics.DynamicsConfig: delay, lag, gains,
 # thrust, drag), a quarter of them exactly Wrapper.py's SimDrone, which the race is tested on.
-DYNAMICS="--dynamics random --dyn_ideal_prob 0.25 --dyn_delay_frames 3"
+# The other drones start as the nominal one and grow with the curriculum (--dyn_curriculum).
+DYNAMICS="--dynamics random --dyn_ideal_prob 0.25 --dyn_delay_frames 3 --dyn_curriculum"
 echo "dynamics: $DYNAMICS"
 OUT="runs/$RUN"
 mkdir -p "$OUT"

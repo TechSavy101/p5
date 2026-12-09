@@ -51,7 +51,7 @@ os.environ.setdefault("SCIPY_ARRAY_API", "1")
 import argparse
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import jax.numpy as jnp
@@ -159,6 +159,16 @@ class DynamicsConfig:
         if kind not in ("random", "wrapper"):
             raise ValueError("dynamics %r: nominal, random or wrapper" % kind)
         return cls(**{**changes, **({"ideal_prob": 1.0} if kind == "wrapper" else {})})
+
+    def at(self, difficulty: float) -> "DynamicsConfig":
+        """These ranges at a difficulty from 0 (every random drone is the nominal one) to 1
+        (the full ranges). The share of SimDrone episodes stays as it is: it is another
+        drone altogether, so there is no easier version of it."""
+        d = float(np.clip(difficulty, 0.0, 1.0))
+        return replace(self, **{k: tuple(d * x for x in getattr(self, k))
+                                for k in ("delay_s", "lag_xy_s", "lag_z_s", "lag_yaw_s", "drag")},
+                       **{k: tuple(x ** d for x in getattr(self, k)) for k in ("gain_xy", "gain_z")},
+                       thrust=tuple(1.0 + d * (x - 1.0) for x in self.thrust))
 
 
 DYN_DIM = 9         # HoverPlant.params(): the drone's parameters, for the critic

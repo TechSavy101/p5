@@ -144,6 +144,7 @@ class PPOConfig:
     dynamics: str = "random"        # the drone: "nominal", "random" or "wrapper" (hover_dynamics.DynamicsConfig)
     dyn_ideal_prob: float = DynamicsConfig.ideal_prob   # "random": share of episodes on Wrapper.py's SimDrone
     dyn_delay_frames: float = 3.0   # ... and the longest command delay, in 15 Hz frames
+    dyn_curriculum: bool = False    # ... the ranges grow with the curriculum's difficulty, from the nominal drone
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
     random_start_prob: float = 0.0   # ... this often; the rest start at the layout's start (0: always the start)
@@ -469,6 +470,10 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     env = make_env(cfg, perturb, reward)            # built for the full difficulty ...
     if cur:
         env.set_perturb(course_at(perturb, cur.difficulty))     # ... its first courses are this hard
+    dyn_full = env.plant.dynamics                   # the drones' full ranges (None: nominal)
+    grow_dyn = bool(cur and cfg.dyn_curriculum and dyn_full is not None)
+    if grow_dyn:
+        env.set_dynamics(dyn_full.at(cur.difficulty))           # ... and its first drones
     print(env.splat.describe() if env.splat is not None
           else "no images: true layout + noise %s" % (env.noise,) if env.noise is not None
           else "mjx images: depth only, %d px wide" % cfg.depth_width)
@@ -516,6 +521,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             flown = cur.difficulty if cur else 1.0      # how hard this rollout's new courses are
             if cur:
                 env.set_perturb(course_at(perturb, flown))
+            if grow_dyn:
+                env.set_dynamics(dyn_full.at(flown))
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
             if sched:                                   # this rollout's reward weights
@@ -600,6 +607,11 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                 print("          course difficulty %.1f%% (%d of %d drones through%s): shift %.3f m, dz %.3f m, yaw %.1f deg, mirrored %.0f%%"
                       % (100 * flown, n_passed, N, ", now %.1f%%" % (100 * cur.difficulty) if raised else "",
                          c.shift_m, c.dz_m, c.yaw_deg, 100 * c.mirror_prob))
+            if grow_dyn:
+                d = env.plant.dynamics
+                print("          random drones: delay to %.0f ms, lag to %.0f ms, xy gain x %.2f-%.2f, thrust x %.2f-%.2f, drag to %.3f"
+                      % (1000 * d.delay_s[1], 1000 * max(d.lag_xy_s[1], d.lag_z_s[1], d.lag_yaw_s[1]),
+                         *d.gain_xy, *d.thrust, d.drag[1]))
             if sched:
                 print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
@@ -924,6 +936,10 @@ def main(argv=None):
                     help="--dynamics random: share of episodes on Wrapper.py's SimDrone")
     ap.add_argument("--dyn_delay_frames", type=float, default=PPOConfig.dyn_delay_frames,
                     help="--dynamics random: the longest command delay, in 15 Hz frames")
+    ap.add_argument("--dyn_curriculum", action="store_true",
+                    help="--dynamics random with --curriculum_start: the drones start as the nominal one and "
+                         "their delay, lag, gains, thrust and drag spread to the full ranges with the course's "
+                         "difficulty (the share on SimDrone stays the same)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--splat", action="store_true",
                    help="perception sees the splat, boards moved per world (see IMAGES)")
@@ -1021,6 +1037,7 @@ def main(argv=None):
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
                     splat_backend=a.splat_backend or "auto", dynamics=a.dynamics or PPOConfig.dynamics,
                     dyn_ideal_prob=a.dyn_ideal_prob, dyn_delay_frames=a.dyn_delay_frames,
+                    dyn_curriculum=a.dyn_curriculum,
                     random_start=a.random_start, random_start_prob=a.random_start_prob,
                     random_start_decay_steps=int(a.steps if a.random_start_decay_steps is None
                                                  else a.random_start_decay_steps),
@@ -1047,6 +1064,8 @@ def main(argv=None):
         ap.error("--curriculum_start goes from 0 to 1")
     if a.crash_within_curriculum and (a.curriculum_start is None or a.crash_penalty_start is None):
         ap.error("--crash_within_curriculum needs --curriculum_start and --crash_penalty_start")
+    if a.dyn_curriculum and (a.curriculum_start is None or cfg.dynamics != "random"):
+        ap.error("--dyn_curriculum needs --curriculum_start and --dynamics random")
     if a.curriculum_stages < 1 or not 0.0 < a.curriculum_pass <= 1.0:
         ap.error("--curriculum_stages is at least 1, --curriculum_pass over 0 and at most 1")
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"

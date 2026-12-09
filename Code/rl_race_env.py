@@ -556,6 +556,10 @@ class RaceVecEnv:
             self.splat = SplatWorlds(self.env, backend=splat_backend, contract=contract)
         self.render_s = 0.0                         # time spent making images, for logs
 
+    def set_dynamics(self, dynamics: Optional[DynamicsConfig]):
+        """The drones drawn from the next reset on; those in flight keep theirs."""
+        self.plant.dynamics = dynamics
+
     def set_perturb(self, perturb: PerturbConfig):
         """How different the layouts drawn from now on are (each world's at its next reset).
         dz_m and the unknown window's holes must stay within what the env was built with:
