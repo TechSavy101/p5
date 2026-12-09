@@ -319,6 +319,17 @@ class HoverPlant:
                                 self.lag[:, 3] / 0.1, np.log(c.gain_xy) / 0.35, np.log(c.gain_z) / 0.45,
                                 (c.thrust_k - 1.0) / 0.15, self.drag / 0.03])
 
+    def describe(self, w) -> str:
+        """World w's drone, in a few words."""
+        if self.ideal[w]:
+            return "Wrapper's drone"
+        if self.dynamics is None:
+            return "nominal drone"
+        c = self.ctrl
+        return ("delay %3.0f ms, lag xy %3.0f z %3.0f yaw %3.0f ms, gain xy x%.2f z x%.2f, thrust x%.2f, drag %.3f"
+                % (1000 * self.delay[w], 1000 * self.lag[w, 0], 1000 * self.lag[w, 3], 1000 * self.lag[w, 2],
+                   c.gain_xy[w], c.gain_z[w], c.thrust_k[w], self.drag[w]))
+
     def _arrived(self, t_frame, frame_s, dt):
         """(n, 4): the command acting t_frame s into this frame, after each world's delay and lag."""
         age = np.clip(np.ceil((self.delay - t_frame) / frame_s - 1e-9), 0, self.sent.shape[1] - 1).astype(int)
