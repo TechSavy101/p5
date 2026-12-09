@@ -54,9 +54,11 @@ echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"
 echo "starts: $STARTS"
 # The drone: a new one every episode (hover_dynamics.DynamicsConfig: delay, lag, gains,
-# thrust, drag), a quarter of them exactly Wrapper.py's SimDrone, which the race is tested on.
-# The other drones start as the nominal one and grow with the curriculum (--dyn_curriculum).
-DYNAMICS="--dynamics random --dyn_ideal_prob 0.25 --dyn_delay_frames 3 --dyn_curriculum"
+# thrust, drag), all of them the crazyflow drone with its parameters varied (none is
+# Wrapper.py's SimDrone). Command latency: usually within the 66 ms frame (--dyn_delay_frames 1),
+# with up to 10% of frames late, by up to 120 ms. The drones start as the nominal one and their
+# ranges grow with the curriculum (--dyn_curriculum).
+DYNAMICS="--dynamics random --dyn_delay_frames 1 --dyn_spike_prob 0.1 --dyn_spike_ms 120 --dyn_curriculum"
 echo "dynamics: $DYNAMICS"
 OUT="runs/$RUN"
 mkdir -p "$OUT"

@@ -143,7 +143,9 @@ class PPOConfig:
     splat_backend: str = "auto"
     dynamics: str = "random"        # the drone: "nominal", "random" or "wrapper" (hover_dynamics.DynamicsConfig)
     dyn_ideal_prob: float = DynamicsConfig.ideal_prob   # "random": share of episodes on Wrapper.py's SimDrone
-    dyn_delay_frames: float = 3.0   # ... and the longest command delay, in 15 Hz frames
+    dyn_delay_frames: float = 1.0   # ... the longest usual command latency, in 15 Hz frames
+    dyn_spike_prob: float = 0.10    # ... the most frames of a drone whose command is late
+    dyn_spike_ms: float = 120.0     # ... and how late, at most (ms)
     dyn_curriculum: bool = False    # ... the ranges grow with the curriculum's difficulty, from the nominal drone
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
@@ -351,7 +353,9 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
                       random_start=cfg.random_start, random_start_prob=cfg.random_start_prob,
                       random_start_focus=cfg.random_start_focus,
                       dynamics=DynamicsConfig.make(cfg.dynamics, ideal_prob=cfg.dyn_ideal_prob,
-                                                   delay_s=(0.0, cfg.dyn_delay_frames / 15.0)),
+                                                   delay_s=(0.0, cfg.dyn_delay_frames / 15.0),
+                                                   spike_prob=(0.0, cfg.dyn_spike_prob),
+                                                   spike_max_s=cfg.dyn_spike_ms / 1000.0),
                       noise=LayoutNoise(pos_m=cfg.noise_pos_m, z_m=cfg.noise_z_m, yaw_deg=cfg.noise_yaw_deg,
                                         jitter_m=cfg.noise_jitter_m,
                                         jitter_yaw_deg=cfg.noise_jitter_yaw_deg,
@@ -609,8 +613,10 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                          c.shift_m, c.dz_m, c.yaw_deg, 100 * c.mirror_prob))
             if grow_dyn:
                 d = env.plant.dynamics
-                print("          random drones: delay to %.0f ms, lag to %.0f ms, xy gain x %.2f-%.2f, thrust x %.2f-%.2f, drag to %.3f"
-                      % (1000 * d.delay_s[1], 1000 * max(d.lag_xy_s[1], d.lag_z_s[1], d.lag_yaw_s[1]),
+                print("          random drones: delay to %.0f ms, late frames to %.0f%% (to %.0f ms), lag to %.0f ms, "
+                      "xy gain x %.2f-%.2f, thrust x %.2f-%.2f, drag to %.3f"
+                      % (1000 * d.delay_s[1], 100 * d.spike_prob[1], 1000 * d.spike_max_s,
+                         1000 * max(d.lag_xy_s[1], d.lag_z_s[1], d.lag_yaw_s[1]),
                          *d.gain_xy, *d.thrust, d.drag[1]))
             if sched:
                 print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched))
@@ -758,7 +764,7 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     obs = env.reset()
     # each world's drone, read now: a world that ends draws another
     drones = [env.plant.describe(w) for w in range(worlds)]
-    ideal, delay = env.plant.ideal.copy(), env.plant.delay.copy()
+    ideal, delay, spikes = env.plant.ideal.copy(), env.plant.delay.copy(), env.plant.spike_p.copy()
     over = np.zeros(worlds, bool)
     result = [None] * worlds
     frames = []
@@ -847,8 +853,11 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
           % (P.mean(), C.sum(), worlds, ", mean finish %.1f s" % T.mean() if len(T) else ""))
     if cfg.dynamics == "random":                        # which drones it cannot fly
         mid = cfg.dyn_delay_frames / 15.0 / 2.0
+        half = cfg.dyn_spike_prob / 2.0
         for name, k in (("Wrapper's drone", ideal), ("delay under %.0f ms" % (1000 * mid), ~ideal & (delay < mid)),
-                        ("delay %.0f ms and up" % (1000 * mid), ~ideal & (delay >= mid))):
+                        ("delay %.0f ms and up" % (1000 * mid), ~ideal & (delay >= mid)),
+                        ("late under %.0f%%" % (100 * half), ~ideal & (spikes < half)),
+                        ("late %.0f%% and up" % (100 * half), ~ideal & (spikes >= half))):
             if k.any():
                 print("    %-20s mean %5.1f points, %d / %d complete" % (name, P[k].mean(), C[k].sum(), k.sum()))
     env.close()
@@ -940,16 +949,22 @@ def main(argv=None):
                     help="with --watch / --video: the fixed whole-course camera, not the chase camera")
     ap.add_argument("--dynamics", choices=("nominal", "random", "wrapper"), default=None,
                     help="the drone flown: one fixed crazyflow drone, a new random one every episode "
-                         "(some of them Wrapper.py's SimDrone), or SimDrone only. Default: random, "
+                         "(from the nominal one, see --dyn_*), or Wrapper.py's SimDrone only. Default: random, "
                          "also to --eval (there always the full ranges)")
     ap.add_argument("--dyn_ideal_prob", type=float, default=PPOConfig.dyn_ideal_prob,
-                    help="--dynamics random: share of episodes on Wrapper.py's SimDrone")
+                    help="--dynamics random: share of episodes on Wrapper.py's SimDrone (default 0: none)")
     ap.add_argument("--dyn_delay_frames", type=float, default=PPOConfig.dyn_delay_frames,
-                    help="--dynamics random: the longest command delay, in 15 Hz frames")
+                    help="--dynamics random: the longest usual command latency, in 15 Hz frames "
+                         "(1: within the act() loop's frame)")
+    ap.add_argument("--dyn_spike_prob", type=float, default=PPOConfig.dyn_spike_prob,
+                    help="--dynamics random: each drone has from 0 to this share of frames whose "
+                         "command is late (a slow render or act())")
+    ap.add_argument("--dyn_spike_ms", type=float, default=PPOConfig.dyn_spike_ms,
+                    help="--dynamics random: a late command's latency, at most (ms)")
     ap.add_argument("--dyn_curriculum", action="store_true",
                     help="--dynamics random with --curriculum_start: the drones start as the nominal one and "
-                         "their delay, lag, gains, thrust and drag spread to the full ranges with the course's "
-                         "difficulty (the share on SimDrone stays the same)")
+                         "their delay, late frames, lag, gains, thrust and drag spread to the full ranges with the course's "
+                         "difficulty (a --dyn_ideal_prob share on SimDrone stays the same)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--splat", action="store_true",
                    help="perception sees the splat, boards moved per world (see IMAGES)")
@@ -1047,6 +1062,7 @@ def main(argv=None):
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
                     splat_backend=a.splat_backend or "auto", dynamics=a.dynamics or PPOConfig.dynamics,
                     dyn_ideal_prob=a.dyn_ideal_prob, dyn_delay_frames=a.dyn_delay_frames,
+                    dyn_spike_prob=a.dyn_spike_prob, dyn_spike_ms=a.dyn_spike_ms,
                     dyn_curriculum=a.dyn_curriculum,
                     random_start=a.random_start, random_start_prob=a.random_start_prob,
                     random_start_decay_steps=int(a.steps if a.random_start_decay_steps is None

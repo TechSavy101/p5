@@ -29,7 +29,7 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
    thrust, yaw rate -> yaw setpoint. The drone therefore lags, tilts and
    overshoots, where Wrapper.py's SimDrone follows the command exactly.
    With `dynamics` (hover_dynamics.DynamicsConfig) every episode draws a new
-   drone: command delay and lag, gains, thrust, drag; some ARE SimDrone.
+   drone: command latency (with late frames) and lag, gains, thrust, drag (with dyn ideal_prob, some can be SimDrone).
 3. SCORING. splat_hitl's GateCourse, built from this world's course_spec, is
    the same object Wrapper.py scores with. It sees the drone's segment over the
    frame, and Wrapper.score() turns the windows passed into race points.
@@ -484,7 +484,7 @@ class RaceVecEnv:
             paid for them. info["start_gate"] / info["start_points"]: the legs and points
             credited at each episode's start (0 from the layout's start).
         dynamics: every episode flies a new drone drawn from these ranges (delay, lag,
-            gains, thrust, drag; some exactly Wrapper.py's SimDrone). None: always the
+            gains, thrust, drag; ideal_prob of them Wrapper.py's SimDrone, none by default). None: always the
             nominal one.
         random_start_focus: the fraction of random starts placed on the stretch before one
             of FOCUS_LEG_NAMES (the window, the turnaround behind it, the first gate back),

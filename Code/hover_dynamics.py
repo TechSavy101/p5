@@ -140,12 +140,20 @@ class DynamicsConfig:
 
     A policy trained on ONE drone learns that drone's lag by heart: on Wrapper.py's
     SimDrone (none at all) it over-corrects every frame, and 133 ms more delay
-    crashes it. Ranges are uniform (the gains log-uniform, about 1)."""
-    ideal_prob: float = 0.25        # share of episodes flown on exactly Wrapper.py's SimDrone
-    delay_s: tuple = (0.0, 0.2)     # command -> drone: 0 to 3 frames at 15 Hz
-    lag_xy_s: tuple = (0.0, 0.10)   # first-order lag on the commands, on top of the
-    lag_z_s: tuple = (0.0, 0.10)    # hover loop's own: time constants
-    lag_yaw_s: tuple = (0.0, 0.15)
+    crashes it. Ranges are uniform (the gains log-uniform, about 1).
+
+    The command latency is the act() loop's: a drone's usual latency (delay_s) is
+    within one 15 Hz frame, and some frames are late (a slow render or act(): spike_prob
+    of them, each up to spike_max_s). Commands arrive in the order sent, and until the
+    next one arrives the drone keeps flying the last, as the hover driver does."""
+    ideal_prob: float = 0.0         # share of episodes flown on exactly Wrapper.py's SimDrone (none:
+                                    # every drone is the crazyflow one, varied by the ranges below)
+    delay_s: tuple = (0.0, 1.0 / 15.0)  # command -> drone, usually: within one frame
+    spike_prob: tuple = (0.0, 0.10) # share of frames whose command is late, per drone
+    spike_max_s: float = 0.12       # a late command's latency: uniform from the usual one to this
+    lag_xy_s: tuple = (0.0, 0.05)   # first-order lag on the commands, on top of the
+    lag_z_s: tuple = (0.0, 0.05)    # hover loop's own: time constants
+    lag_yaw_s: tuple = (0.0, 0.08)
     gain_xy: tuple = (0.7, 1.4)     # x kp_vxy_deg
     gain_z: tuple = (0.6, 1.5)      # x kp_z and kp_vz
     thrust: tuple = (0.85, 1.15)    # thrust the drone gives / thrust asked for (battery, mass)
@@ -161,12 +169,14 @@ class DynamicsConfig:
         return cls(**{**changes, **({"ideal_prob": 1.0} if kind == "wrapper" else {})})
 
     def at(self, difficulty: float) -> "DynamicsConfig":
-        """These ranges at a difficulty from 0 (every random drone is the nominal one) to 1
-        (the full ranges). The share of SimDrone episodes stays as it is: it is another
-        drone altogether, so there is no easier version of it."""
+        """These ranges at a difficulty from 0 (every drone is the nominal crazyflow one) to 1
+        (the full ranges). Late frames grow the same way: more of them, and later. A share
+        of SimDrone episodes (ideal_prob, 0 by default) stays as it is: it is another drone
+        altogether, so there is no easier version of it."""
         d = float(np.clip(difficulty, 0.0, 1.0))
-        return replace(self, **{k: tuple(d * x for x in getattr(self, k))
-                                for k in ("delay_s", "lag_xy_s", "lag_z_s", "lag_yaw_s", "drag")},
+        return replace(self, spike_max_s=d * self.spike_max_s,
+                       **{k: tuple(d * x for x in getattr(self, k))
+                          for k in ("delay_s", "spike_prob", "lag_xy_s", "lag_z_s", "lag_yaw_s", "drag")},
                        **{k: tuple(x ** d for x in getattr(self, k)) for k in ("gain_xy", "gain_z")},
                        thrust=tuple(1.0 + d * (x - 1.0) for x in self.thrust))
 
@@ -260,7 +270,9 @@ class HoverPlant:
         self.rng = np.random.default_rng(seed)
         n = sim.n_worlds
         self.ideal = np.zeros(n, bool)                  # flown as Wrapper.py's SimDrone
-        self.delay = np.zeros(n)                        # s
+        self.delay = np.zeros(n)                        # s: the usual command latency
+        self.spike_p = np.zeros(n)                      # share of frames whose command is late
+        self.late = np.zeros((n, 1))                    # s: when each sent command arrives, after its frame began
         self.lag = np.zeros((n, 4))                     # s, per hover command column
         self.drag = np.zeros(n)                         # N per m/s
         self.sent = np.zeros((n, 1, 4))                 # the last frames' commands, newest first
@@ -288,6 +300,7 @@ class HoverPlant:
             self._draw(mask)
             hold = np.column_stack([np.zeros((len(p), 3)), p[:, 2]])    # before the first command: hover
             self.sent[mask] = hold[mask][:, None]
+            self.late[mask] = 0.0                       # ... already there
             self.filt[mask] = hold[mask]
 
     def _draw(self, mask):
@@ -302,21 +315,23 @@ class HoverPlant:
 
         self.ideal[m] = self.rng.random(n) < d.ideal_prob
         self.delay[m] = uni(d.delay_s)
+        self.spike_p[m] = uni(d.spike_prob)
         xy = uni(d.lag_xy_s)
         self.lag[m] = np.column_stack([xy, xy, uni(d.lag_yaw_s), uni(d.lag_z_s)])
         self.ctrl.gain_xy[m], self.ctrl.gain_z[m] = log_uni(d.gain_xy), log_uni(d.gain_z)
         self.ctrl.thrust_k[m] = uni(d.thrust)
         self.drag[m] = uni(d.drag)
         i = m & self.ideal                              # SimDrone has none of these
-        self.delay[i] = self.drag[i] = 0.0
+        self.delay[i] = self.spike_p[i] = self.drag[i] = 0.0
         self.lag[i] = 0.0
         self.ctrl.gain_xy[i] = self.ctrl.gain_z[i] = self.ctrl.thrust_k[i] = 1.0
 
     def params(self) -> np.ndarray:
         """(n, DYN_DIM): every world's true drone, about +-1. Nominal: zeros. Critic only."""
         c = self.ctrl
-        return np.column_stack([self.ideal, self.delay / 0.2, self.lag[:, 0] / 0.1, self.lag[:, 2] / 0.15,
-                                self.lag[:, 3] / 0.1, np.log(c.gain_xy) / 0.35, np.log(c.gain_z) / 0.45,
+        return np.column_stack([self.ideal, self.delay / 0.067,
+                                self.lag[:, 0] / 0.05, self.lag[:, 2] / 0.08,
+                                self.lag[:, 3] / 0.05, np.log(c.gain_xy) / 0.35, np.log(c.gain_z) / 0.45,
                                 (c.thrust_k - 1.0) / 0.15, self.drag / 0.03])
 
     def describe(self, w) -> str:
@@ -326,13 +341,16 @@ class HoverPlant:
         if self.dynamics is None:
             return "nominal drone"
         c = self.ctrl
-        return ("delay %3.0f ms, lag xy %3.0f z %3.0f yaw %3.0f ms, gain xy x%.2f z x%.2f, thrust x%.2f, drag %.3f"
-                % (1000 * self.delay[w], 1000 * self.lag[w, 0], 1000 * self.lag[w, 3], 1000 * self.lag[w, 2],
+        return ("delay %2.0f ms, %2.0f%% late, lag xy %2.0f z %2.0f yaw %2.0f ms, gain xy x%.2f z x%.2f, thrust x%.2f, drag %.3f"
+                % (1000 * self.delay[w], 100 * self.spike_p[w], 1000 * self.lag[w, 0], 1000 * self.lag[w, 3], 1000 * self.lag[w, 2],
                    c.gain_xy[w], c.gain_z[w], c.thrust_k[w], self.drag[w]))
 
     def _arrived(self, t_frame, frame_s, dt):
-        """(n, 4): the command acting t_frame s into this frame, after each world's delay and lag."""
-        age = np.clip(np.ceil((self.delay - t_frame) / frame_s - 1e-9), 0, self.sent.shape[1] - 1).astype(int)
+        """(n, 4): the command acting t_frame s into this frame, after each world's latency
+        and lag: the newest command that has arrived (the oldest kept, if none has)."""
+        frames_ago = np.arange(self.sent.shape[1]) * frame_s
+        arrived = self.late - frames_ago <= t_frame + 1e-9          # (n, F): arrival times are in order
+        age = np.where(arrived.any(1), arrived.argmax(1), self.sent.shape[1] - 1)
         cmd = self.sent[np.arange(len(age)), age]
         k = np.where(self.lag > 1e-6, 1.0 - np.exp(-dt / np.maximum(self.lag, 1e-6)), 1.0)
         self.filt += k * (cmd - self.filt)
@@ -363,10 +381,20 @@ class HoverPlant:
         steps = total = int(round(duration_s * self.sim.freq))
         vary = self.dynamics is not None
         if vary:
-            frames = 1 + int(math.ceil(self.dynamics.delay_s[1] / duration_s - 1e-9))
-            while self.sent.shape[1] < frames:          # room for the longest delay
+            d = self.dynamics
+            longest = max(d.delay_s[1], d.spike_max_s)
+            frames = 2 + int(math.ceil(longest / duration_s - 1e-9))
+            while self.sent.shape[1] < frames:          # room for the longest latency
                 self.sent = np.concatenate([self.sent, self.sent[:, -1:]], axis=1)
+                self.late = np.concatenate([self.late, self.late[:, -1:]], axis=1)
+            # this frame's command: the usual latency, or late (up to spike_max_s); never
+            # before the one sent last frame (the act() loop is one thread)
+            n = len(self.delay)
+            spike = self.rng.random(n) < self.spike_p
+            late = np.where(spike, self.rng.uniform(self.delay, np.maximum(self.delay, d.spike_max_s)), self.delay)
+            late = np.maximum(late, self.late[:, 0] - duration_s)
             self.sent = np.concatenate([np.asarray(hover, float)[:, None], self.sent[:, :-1]], axis=1)
+            self.late = np.concatenate([late[:, None], self.late[:, :-1]], axis=1)
             p0, _, yaw0 = self.state()
         frame_hover = hover
         while steps > 0:
