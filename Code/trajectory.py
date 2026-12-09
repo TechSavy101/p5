@@ -1,7 +1,7 @@
 """Smooth paths through the windows, and a speed profile along them.
 
-Inspired by Group 3's P5 (RBE595 Hands-On Aerial Robotics, the course's public
-repo): their trajectory_generator.py fits a B-spline through waypoints with
+Inspired by Group3_p5, a previous year's group (the public
+RBE595_Hands_On_Aerial_Robotics repo): their trajectory_generator.py fits a B-spline through waypoints with
 distance-based time allocation, and their goToWaypoint() shapes the speed with
 a trapezoidal profile (accelerate, cruise, decelerate, with an acceleration
 cap) before the controller tracks it with velocity feedforward. Ideas adapted,
@@ -22,7 +22,7 @@ window, so everything here is receding-horizon, rebuilt every tick:
     path (pure pursuit), so the drone follows the curve without overshoot;
   * the command may change by at most a_max per second, and its acceleration
     by at most j_max per second (jerk limit): an S-curve speed profile, the
-    smooth version of Group 3's trapezoid.
+    smooth version of Group3_p5's trapezoid.
 """
 import math
 
