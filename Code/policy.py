@@ -106,10 +106,27 @@ VZ_MAX = 0.50                           # m/s vertical
 V_CMD_MAX = 1.45                        # m/s, horizontal speed of any FinalRacer command
 K_LAT = 1.2                             # 1/s, pull onto the window's axis on the run-in
 LAT_OK = 0.04                           # m off the axis: full speed through the window
+LAT_LEAD_S = np.array([0.35, 0.35, 0.55])   # s: the cross-track pull uses where the drone will be
+                                        # this much later at its measured velocity (x, y, z): the real
+                                        # drone answers a command 0.35 s (xy) / 0.6 s (z) late
+                                        # (SYSID_RESULTS.md), and pulling on the error now overshoots
 LAT_SLOW = 0.20                         # m: speed falls to 35% this far beyond LAT_OK
 CORR_MAX = 0.30                         # m/s, cap on that pull
 YAW_RATE_MAX = 1.5                      # rad/s (the runtime caps 90 deg/s = 1.57)
 YAW_ACC_MAX = 5.0                       # rad/s^2, smooths the yaw command
+# yaw-sign check (yaw_out()): if the drone turns the opposite way to our yaw-rate
+# commands (fly.py run without the --yaw-sign this drone needs), the camera swings
+# away from the windows and nothing is ever detected. We compare each command with
+# the turn measured a little later and, if they disagree, send the opposite sign.
+YAW_CHECK_MIN = 0.4                     # rad/s: only commands at least this big are compared
+YAW_CHECK_N = 6                         # ... and this many of them before deciding
+# camera tilt (tilt_pose()): the lab renders the camera at the drone's real attitude,
+# and a drone that accelerates tilts (about 15-25 deg at our accelerations). Our
+# state has no roll or pitch, so we estimate them from the measured acceleration
+# (the thrust points along acceleration + gravity) and tell perception.
+TILT_COMP = True
+TILT_A_MAX = 8.0                        # m/s^2: a larger measured acceleration is a glitch: level
+YAW_CHECK_GAIN = 0.3                    # response/command below -this: flip; above +this (2N): fine
 TURN_EXIT_DEG = 180.0                   # leave the about-turn once slow, whatever the heading:
                                         # the run back needs no camera to start (the
                                         # windows were measured on the way out)
@@ -355,6 +372,12 @@ class FinalRacer(Policy):
         self.hold = None            # where to hover while braking / done
         self.scan_t0 = None         # when the yaw sweep (search fallback) started
         self.yaw_rate_prev = 0.0    # last yaw-rate command, for the yaw-acceleration limit
+        self.yaw_flip = 1.0         # -1 once the drone is found to turn the opposite way (yaw_out)
+        self.yaw_ok = False         # the drone was found to turn the way we ask: stop checking
+        self.yaw_hist = []          # our last yaw-rate commands (before any flip), newest last
+        self.yaw_seen = None        # (yaw, t) at the last act()
+        self.yaw_sum = [0.0, 0.0, 0]  # sum of command x measured rate, of command^2, and count
+        self.v_seen = None          # (velocity, t) at the last act(), for the camera tilt
         self.t_prev = None          # time of the last act() call
         self.z_target = None        # our copy of the runtime's height target (see fence())
         self.shaper = SpeedShaper(a_max=A_MAX, a_lat=A_LAT, vz_max=VZ_MAX, j_max=J_MAX)
@@ -662,7 +685,9 @@ class FinalRacer(Policy):
             lat = float(np.linalg.norm(e.lateral(p)))
             if a < 0.0:
                 v_cap = min(v_cap, V_GATE * float(np.clip(1.0 - (lat - LAT_OK) / LAT_SLOW, 0.35, 1.0)))
-            corr = -K_LAT * e.lateral(p)
+            v_meas = np.asarray(state.velocity_ms, float)
+            p_lead = p + LAT_LEAD_S * v_meas if np.all(np.isfinite(v_meas)) else p
+            corr = -K_LAT * e.lateral(p_lead)
             nc = float(np.linalg.norm(corr))
             if nc > CORR_MAX:
                 corr *= CORR_MAX / nc
@@ -680,6 +705,64 @@ class FinalRacer(Policy):
         r = float(np.clip(r, -YAW_RATE_MAX, YAW_RATE_MAX))
         self.yaw_rate_prev = r
         return r
+
+    def tilt_pose(self, state):
+        """(ours) (camera position, camera -> world rotation) for perception,
+        with the drone's roll and pitch estimated from its acceleration; None:
+        level (the first frame, or a glitch). The thrust, and so the body's z
+        axis, points along acceleration + gravity; the body's x axis is the
+        heading tipped onto the plane square to it. The camera looks along body
+        x (x right, y down, z forward, as perception's cam_to_world_rot)."""
+        v, t = np.asarray(state.velocity_ms, float), float(state.t_s)
+        prev, self.v_seen = self.v_seen, (v.copy(), t)
+        if not TILT_COMP or prev is None or not np.all(np.isfinite(v)):
+            return None
+        dt = t - prev[1]
+        if not 1e-3 < dt < 0.3:
+            return None
+        a = (v - prev[0]) / dt
+        if not np.all(np.isfinite(a)) or np.linalg.norm(a) > TILT_A_MAX:
+            return None
+        zb = np.array([a[0], a[1], a[2] + 9.81])
+        zb /= np.linalg.norm(zb)
+        yaw = float(state.yaw_rad)
+        f = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+        xb = f - (f @ zb) * zb
+        xb /= np.linalg.norm(xb)
+        yb = np.cross(zb, xb)
+        R_cam = np.column_stack([-yb, -zb, xb])                 # camera x, y, z in the world
+        return np.asarray(state.position_m, float).copy(), R_cam
+
+    def yaw_out(self, yaw_rate, state):
+        """(ours) The yaw rate to send for the yaw rate we want, after the
+        yaw-sign check. The runtime multiplies our yaw rate by its --yaw-sign
+        before the drone gets it; with the wrong sign for this drone the yaw
+        loop runs away (the camera ends up facing backwards and no window is
+        ever seen). So: compare each command with the turn measured two frames
+        later (the drone's yaw responds after about 0.1-0.25 s); if the drone
+        clearly turns the other way, flip the sign of everything we send."""
+        yaw, t = float(state.yaw_rad), float(state.t_s)
+        if self.yaw_seen is not None and not self.yaw_ok and len(self.yaw_hist) >= 2:
+            dt = t - self.yaw_seen[1]
+            cmd = self.yaw_hist[-2]
+            if 1e-3 < dt < 0.3 and abs(cmd) >= YAW_CHECK_MIN:
+                meas = wrap_pi(yaw - self.yaw_seen[0]) / dt
+                self.yaw_sum[0] += cmd * meas
+                self.yaw_sum[1] += cmd * cmd
+                self.yaw_sum[2] += 1
+                g = self.yaw_sum[0] / self.yaw_sum[1]
+                if self.yaw_sum[2] >= YAW_CHECK_N and g < -YAW_CHECK_GAIN:
+                    self.yaw_flip = -self.yaw_flip
+                    self.yaw_sum = [0.0, 0.0, 0]
+                    self.yaw_hist = []
+                    self.log(state, "YAW SIGN: the drone turns opposite to our commands "
+                                    "(gain %.2f): flipping them. Next run, fly with the "
+                                    "other --yaw-sign" % g)
+                elif self.yaw_sum[2] >= 2 * YAW_CHECK_N and g > YAW_CHECK_GAIN:
+                    self.yaw_ok = True
+        self.yaw_hist = (self.yaw_hist + [float(yaw_rate)])[-3:]
+        self.yaw_seen = (yaw, t)
+        return float(yaw_rate) * self.yaw_flip
 
     def brake(self, state):
         """(ours) Slow down at the acceleration limit, then hold the spot with
@@ -884,10 +967,12 @@ class FinalRacer(Policy):
 
         leg = self.next_leg
         det = None
+        self.finder.camera_pose = self.tilt_pose(state)                 # ours: the camera's tilt
         if leg is not None and leg.kind == "racing":
             det = self.detect_window(obs.rgb, obs.depth_m, state)       # ours: + state
         elif leg is not None and leg.kind == "unknown":
             det = self.find_gap(obs.rgb, obs.depth_m, state)
+        self.finder.camera_pose = None
         seen = None if det is None else self.locate(det, obs.depth_m, state)
 
         v_world, yaw_rate = np.zeros(3), 0.0
@@ -947,7 +1032,10 @@ class FinalRacer(Policy):
                     self.log(state, "%s not found: flying on the prior" % leg.name)
                     e.hits = HITS_LOCK                          # trust the prior from here on
             else:
-                self.scan_t0 = None
+                if locked:
+                    self.scan_t0 = None                         # ours: a sweep ends only once
+                                                                # the window is seen (or the leg
+                                                                # changes), so its 6 s add up
                 v_world = self.follow_leg(leg, e, state)
                 nxt_leg = self.race.legs[self.leg + 1] if self.leg + 1 < len(self.race.legs) else None
                 if leg.kind == "finish":
@@ -975,6 +1063,7 @@ class FinalRacer(Policy):
                              % (leg.name, float(np.linalg.norm(self.shaper.v_prev)),
                                 np.round(e.c, 3), e.hits))
                     self.leg += 1
+                    self.scan_t0 = None
                     if leg.kind == "finish":
                         self.set_mode("done", state)
                     elif leg.kind == "unknown" and not leg.back:
@@ -1021,7 +1110,7 @@ class FinalRacer(Policy):
                          points=None if det is None else det.get("corners"),
                          mode=self.mode)
         return Action("velocity", "body_flu", world_to_body(v_world, state.yaw_rad),
-                      yaw_rate_rad_s=float(yaw_rate))
+                      yaw_rate_rad_s=self.yaw_out(yaw_rate, state))   # ours: after the yaw-sign check
 
 
 def body_to_world(v_body, yaw_rad):
@@ -1102,8 +1191,9 @@ class RLRacer(FinalRacer):
         if self.mode != mode_was:
             self.log(state, "%-8s -> %-8s (%s)" % (mode_was, self.mode, leg.name if leg else "-"))
 
-        # 2. perception: FinalRacer's
+        # 2. perception: FinalRacer's (with its camera-tilt estimate, as in training)
         det, seen = None, False
+        self.finder.camera_pose = self.tilt_pose(state)
         if leg is not None and leg.kind == "racing":
             det = self.detect_window(obs.rgb, obs.depth_m, state)
         elif leg is not None and leg.kind == "unknown":
@@ -1140,7 +1230,7 @@ class RLRacer(FinalRacer):
                          points=None if det is None else det.get("corners"),
                          mode=self.mode)
         return Action("velocity", "body_flu", world_to_body(v_world, yaw),
-                      yaw_rate_rad_s=float(yaw_rate))
+                      yaw_rate_rad_s=self.yaw_out(yaw_rate, state))   # after the yaw-sign check
 
 
 class HoverHere(Policy):
