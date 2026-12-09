@@ -4,7 +4,7 @@ what it found. No drone, no simulator loop: the quickest way to see whether
 the detector finds every opening.
 
     # in the starter pack: render the default views (start + 1 m before each leg)
-    python3 tools/render_views.py --cpu --out ../p5_GroupN/views
+    python3 tools/render_views.py --cpu --out ../p5_Group3/views
     # in our folder:
     python3 Code/check_perception.py --views views
 
