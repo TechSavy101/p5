@@ -18,11 +18,11 @@ official collision map, the drone's geofence), scores 100/100:
 
 | drone model | time |
 |---|---|
-| follows commands exactly (as the course's Wrapper sim does) | 12.5 s |
-| same, every window moved in the map by up to 0.4 m and 25° | 12.9 s |
-| 0.25 s velocity lag (with and without the moved windows) | 17–18 s |
-| the real drone's measured response (`SYSID_RESULTS.md`: 0.15 s lag + 0.2 s delay) | 21.2 s |
-| same, `P5_SPEED_SCALE=0.6` | 24.8 s |
+| follows commands exactly (as the course's Wrapper sim does) | 13.0 s |
+| the real drone's measured response (`SYSID_RESULTS.md`: 0.15 s lag + 0.2 s delay), camera tilting with the drone as in the lab | 20.5 s |
+| same, every window moved in the map by up to 0.4 m and 25° | 20.9 s |
+| same, flown with the wrong `--yaw-sign` (the policy finds and flips it) | 21.5 s |
+| same, `P5_SPEED_SCALE=0.8` / `0.6` | 21.7 s / 23.1 s |
 
 On the real drone, start with `P5_SPEED_SCALE=0.6` and step up.
 
@@ -101,11 +101,16 @@ PYTHONPATH=Code:$PYTHONPATH python3 ../p5_starter/tools/fly.py \
   --worker-port 7790 \
   --policy      policy:FinalRacer \
   --hold-altitude-m 0.7 \
+  --yaw-sign    -1 \
   --log         run.json \
   --dry-run
 ```
 
-then the same without `--dry-run`. `policy_template:FinalRacer` is the same
+then the same without `--dry-run`. **`--yaw-sign -1`**: our Crazyflies turn
+the opposite way with the default +1 (`SYSID_RESULTS.md`), which swings the
+camera away from the windows. The policy also checks this itself: if the drone
+turns opposite to its commands it flips them and prints `YAW SIGN: ...` (then
+use the other `--yaw-sign` next run). `policy_template:FinalRacer` is the same
 class. `policy:HoverHere` is the hover check.
 
 Options, by environment variable so the commands above do not change:
@@ -237,8 +242,14 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   vertical speed is kept between 0.22 and 1.68 m. In tests with a drone up to
   0.6 s slower to respond than commanded, and the unknown window 0.30 m
   further back, it never came closer than 9 cm to the box.
+* **Camera tilt.** The lab renders the camera at the drone's real attitude,
+  and the drone tilts 15–25° when it accelerates hard. The state has no roll
+  or pitch, so `tilt_pose()` estimates them from the measured acceleration
+  (thrust along acceleration + gravity) and perception back-projects with
+  that camera pose (`ApertureFinder.camera_pose`).
 * **search fallback.** If a window is still not seen at its pre-point, the
-  drone stops there and sweeps the yaw for up to 6 s, then flies on the prior.
+  drone stops there and sweeps the yaw for up to 6 s in all (the time adds
+  up if it drifts in and out of the stop point), then flies on the prior.
   For the unknown window it stops 1.10 m out instead, where its irregular
   hole fits in the image whole (cut by the frame, perception rejects it).
 * **turn.** Behind the unknown window it brakes 0.6 m past it, turns round,
