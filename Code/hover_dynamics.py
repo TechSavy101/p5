@@ -54,6 +54,7 @@ import sys
 from dataclasses import dataclass
 from typing import Optional
 
+import jax.numpy as jnp
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -133,6 +134,36 @@ class HoverGains:
     i_limit_vz: float = 1.0         # m
 
 
+@dataclass
+class DynamicsConfig:
+    """How different the drones are. Every reset draws a new one for the world.
+
+    A policy trained on ONE drone learns that drone's lag by heart: on Wrapper.py's
+    SimDrone (none at all) it over-corrects every frame, and 133 ms more delay
+    crashes it. Ranges are uniform (the gains log-uniform, about 1)."""
+    ideal_prob: float = 0.25        # share of episodes flown on exactly Wrapper.py's SimDrone
+    delay_s: tuple = (0.0, 0.2)     # command -> drone: 0 to 3 frames at 15 Hz
+    lag_xy_s: tuple = (0.0, 0.10)   # first-order lag on the commands, on top of the
+    lag_z_s: tuple = (0.0, 0.10)    # hover loop's own: time constants
+    lag_yaw_s: tuple = (0.0, 0.15)
+    gain_xy: tuple = (0.7, 1.4)     # x kp_vxy_deg
+    gain_z: tuple = (0.6, 1.5)      # x kp_z and kp_vz
+    thrust: tuple = (0.85, 1.15)    # thrust the drone gives / thrust asked for (battery, mass)
+    drag: tuple = (0.0, 0.03)       # N per m/s, on top of the model's
+
+    @classmethod
+    def make(cls, kind, **changes):
+        """"nominal": one fixed drone (None). "random": these ranges. "wrapper": SimDrone only."""
+        if kind == "nominal":
+            return None
+        if kind not in ("random", "wrapper"):
+            raise ValueError("dynamics %r: nominal, random or wrapper" % kind)
+        return cls(**{**changes, **({"ideal_prob": 1.0} if kind == "wrapper" else {})})
+
+
+DYN_DIM = 9         # HoverPlant.params(): the drone's parameters, for the critic
+
+
 class HoverModeController:
     """Batched (n_worlds) firmware hover-mode outer loop -> crazyflow attitude commands.
 
@@ -152,6 +183,10 @@ class HoverModeController:
         self.i_z = np.zeros(n)
         self.i_vz = np.zeros(n)
         self.yaw_sp = np.zeros(n)
+        # each world's drone (DynamicsConfig); ones: the nominal drone
+        self.gain_xy = np.ones(n)
+        self.gain_z = np.ones(n)
+        self.thrust_k = np.ones(n)
 
     def reset(self, mask, yaw):
         mask = np.asarray(mask, bool)
@@ -170,19 +205,19 @@ class HoverModeController:
         ex, ey = vx_sp - vx_b, vy_sp - vy_b
         self.i_vx = np.clip(self.i_vx + ex * dt, -g.i_limit_vxy, g.i_limit_vxy)
         self.i_vy = np.clip(self.i_vy + ey * dt, -g.i_limit_vxy, g.i_limit_vxy)
-        pitch = np.clip(g.kp_vxy_deg * ex + g.ki_vxy_deg * self.i_vx, -g.tilt_max_deg, g.tilt_max_deg)
-        roll_y = np.clip(g.kp_vxy_deg * ey + g.ki_vxy_deg * self.i_vy, -g.tilt_max_deg, g.tilt_max_deg)
+        pitch = np.clip(g.kp_vxy_deg * self.gain_xy * ex + g.ki_vxy_deg * self.i_vx, -g.tilt_max_deg, g.tilt_max_deg)
+        roll_y = np.clip(g.kp_vxy_deg * self.gain_xy * ey + g.ki_vxy_deg * self.i_vy, -g.tilt_max_deg, g.tilt_max_deg)
         # crazyflow: +pitch accelerates along the heading, +roll towards -y (body)
         roll = -roll_y
         # z: position PID -> climb rate -> velocity PID -> thrust about the hover base
         ez = z_sp - pos[:, 2]
         self.i_z = np.clip(self.i_z + ez * dt, -g.i_limit_z, g.i_limit_z)
-        vz_sp = np.clip(g.kp_z * ez + g.ki_z * self.i_z, -g.vz_max, g.vz_max)
+        vz_sp = np.clip(g.kp_z * self.gain_z * ez + g.ki_z * self.i_z, -g.vz_max, g.vz_max)
         evz = vz_sp - vel[:, 2]
         self.i_vz = np.clip(self.i_vz + evz * dt, -g.i_limit_vz, g.i_limit_vz)
-        pwm = g.thrust_base_pwm + g.thrust_scale_pwm * (g.kp_vz * evz + g.ki_vz * self.i_vz)
+        pwm = g.thrust_base_pwm + g.thrust_scale_pwm * (g.kp_vz * self.gain_z * evz + g.ki_vz * self.i_vz)
         pwm = np.maximum(pwm, g.thrust_min_pwm)
-        thrust = np.minimum(self.m * G * pwm / g.thrust_base_pwm, self.thrust_max)
+        thrust = np.minimum(self.thrust_k * self.m * G * pwm / g.thrust_base_pwm, self.thrust_max)
         # yaw: the rate moves the setpoint
         self.yaw_sp = (self.yaw_sp + w * dt + math.pi) % (2 * math.pi) - math.pi
         out = np.zeros((self.n, 1, 4))
@@ -207,8 +242,19 @@ class HoverPlant:
     runs at its own rate whatever the frame rate is (the sim rate must be a
     multiple of 100 Hz)."""
 
-    def __init__(self, sim, gains: HoverGains = HoverGains()):
+    def __init__(self, sim, gains: HoverGains = HoverGains(),
+                 dynamics: Optional[DynamicsConfig] = None, seed: int = 0):
+        """dynamics: draw every world a new drone at each reset; None: the nominal drone."""
         self.sim = sim
+        self.dynamics = dynamics
+        self.rng = np.random.default_rng(seed)
+        n = sim.n_worlds
+        self.ideal = np.zeros(n, bool)                  # flown as Wrapper.py's SimDrone
+        self.delay = np.zeros(n)                        # s
+        self.lag = np.zeros((n, 4))                     # s, per hover command column
+        self.drag = np.zeros(n)                         # N per m/s
+        self.sent = np.zeros((n, 1, 4))                 # the last frames' commands, newest first
+        self.filt = np.zeros((n, 4))                    # the command after delay and lag
         m, tmax = drone_params(sim)
         self.ctrl = HoverModeController(sim.n_worlds, m, tmax, gains)
         self.every = int(round(sim.freq / gains.rate_hz))
@@ -226,14 +272,88 @@ class HoverPlant:
 
     def reset(self, mask=None):
         mask = np.ones(self.sim.n_worlds, bool) if mask is None else np.asarray(mask, bool)
-        self.ctrl.reset(mask, self.state()[2])
+        p, _, yaw = self.state()
+        self.ctrl.reset(mask, yaw)
+        if self.dynamics is not None:
+            self._draw(mask)
+            hold = np.column_stack([np.zeros((len(p), 3)), p[:, 2]])    # before the first command: hover
+            self.sent[mask] = hold[mask][:, None]
+            self.filt[mask] = hold[mask]
+
+    def _draw(self, mask):
+        """A new drone for every world in mask."""
+        d, n, m = self.dynamics, int(mask.sum()), mask
+
+        def uni(r):
+            return self.rng.uniform(r[0], r[1], n)
+
+        def log_uni(r):
+            return np.exp(self.rng.uniform(math.log(r[0]), math.log(r[1]), n))
+
+        self.ideal[m] = self.rng.random(n) < d.ideal_prob
+        self.delay[m] = uni(d.delay_s)
+        xy = uni(d.lag_xy_s)
+        self.lag[m] = np.column_stack([xy, xy, uni(d.lag_yaw_s), uni(d.lag_z_s)])
+        self.ctrl.gain_xy[m], self.ctrl.gain_z[m] = log_uni(d.gain_xy), log_uni(d.gain_z)
+        self.ctrl.thrust_k[m] = uni(d.thrust)
+        self.drag[m] = uni(d.drag)
+        i = m & self.ideal                              # SimDrone has none of these
+        self.delay[i] = self.drag[i] = 0.0
+        self.lag[i] = 0.0
+        self.ctrl.gain_xy[i] = self.ctrl.gain_z[i] = self.ctrl.thrust_k[i] = 1.0
+
+    def params(self) -> np.ndarray:
+        """(n, DYN_DIM): every world's true drone, about +-1. Nominal: zeros. Critic only."""
+        c = self.ctrl
+        return np.column_stack([self.ideal, self.delay / 0.2, self.lag[:, 0] / 0.1, self.lag[:, 2] / 0.15,
+                                self.lag[:, 3] / 0.1, np.log(c.gain_xy) / 0.35, np.log(c.gain_z) / 0.45,
+                                (c.thrust_k - 1.0) / 0.15, self.drag / 0.03])
+
+    def _arrived(self, t_frame, frame_s, dt):
+        """(n, 4): the command acting t_frame s into this frame, after each world's delay and lag."""
+        age = np.clip(np.ceil((self.delay - t_frame) / frame_s - 1e-9), 0, self.sent.shape[1] - 1).astype(int)
+        cmd = self.sent[np.arange(len(age)), age]
+        k = np.where(self.lag > 1e-6, 1.0 - np.exp(-dt / np.maximum(self.lag, 1e-6)), 1.0)
+        self.filt += k * (cmd - self.filt)
+        return self.filt
+
+    def _write(self, **states):
+        st = self.sim.data.states
+        self.sim.data = self.sim.data.replace(states=st.replace(**{
+            k: jnp.asarray(x, getattr(st, k).dtype) for k, x in states.items()}))
+
+    def _fly_ideal(self, hover, p0, yaw0, duration_s):
+        """Put the ideal worlds where Wrapper.py's SimDrone would be after this frame."""
+        i = self.ideal
+        st = self.sim.data.states
+        pos, quat, vel, ang = (np.array(x) for x in (st.pos, st.quat, st.vel, st.ang_vel))
+        c, s = np.cos(yaw0[i]), np.sin(yaw0[i])
+        v = np.column_stack([c * hover[i, 0] - s * hover[i, 1], s * hover[i, 0] + c * hover[i, 1],
+                             (hover[i, 3] - p0[i, 2]) / duration_s])
+        pos[i, 0] = p0[i] + v * duration_s
+        quat[i, 0] = Rotation.from_euler("xyz", np.column_stack(
+            [np.zeros((len(c), 2)), yaw0[i] + hover[i, 2] * duration_s])).as_quat()
+        vel[i, 0] = v
+        ang[i, 0] = 0.0
+        self._write(pos=pos, quat=quat, vel=vel, ang_vel=ang)
 
     def fly(self, hover: np.ndarray, duration_s: float, on_step=None):
         """Hold the (n, 4) hover command for duration_s of simulated time."""
-        steps = int(round(duration_s * self.sim.freq))
+        steps = total = int(round(duration_s * self.sim.freq))
+        vary = self.dynamics is not None
+        if vary:
+            frames = 1 + int(math.ceil(self.dynamics.delay_s[1] / duration_s - 1e-9))
+            while self.sent.shape[1] < frames:          # room for the longest delay
+                self.sent = np.concatenate([self.sent, self.sent[:, -1:]], axis=1)
+            self.sent = np.concatenate([np.asarray(hover, float)[:, None], self.sent[:, :-1]], axis=1)
+            p0, _, yaw0 = self.state()
+        frame_hover = hover
         while steps > 0:
             if self.phase % self.every == 0:
                 p, v, yaw = self.state()
+                if vary:
+                    hover = self._arrived((total - steps) / self.sim.freq, duration_s, self.ctrl.dt)
+                    self._write(force=(-self.drag[:, None] * v)[:, None])
                 self.sim.attitude_control(self.ctrl.attitude(hover, p, v, yaw))
             k = min(steps, self.every - self.phase % self.every)
             self.sim.step(k)
@@ -241,6 +361,8 @@ class HoverPlant:
             steps -= k
             if on_step is not None:
                 on_step()
+        if vary and self.ideal.any():
+            self._fly_ideal(frame_hover, p0, yaw0, duration_s)
 
 
 # --------------------------------------------------------------------------- #

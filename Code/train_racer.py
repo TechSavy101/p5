@@ -85,6 +85,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from crazyflow_env import PerturbConfig                     # noqa: E402
+from hover_dynamics import DynamicsConfig                   # noqa: E402
 from rl_race_env import (ACT_DIM, N_LEGS, OBS_DIM, PRIV_DIM, REWARD_TERMS, LayoutNoise,   # noqa: E402
                          RaceVecEnv, RewardConfig)
 
@@ -140,6 +141,9 @@ class PPOConfig:
     noise_jitter_yaw_per_m_deg: float = LayoutNoise.jitter_yaw_per_m_deg
     noise_fuse: bool = LayoutNoise.fuse
     splat_backend: str = "auto"
+    dynamics: str = "random"        # the drone: "nominal", "random" or "wrapper" (hover_dynamics.DynamicsConfig)
+    dyn_ideal_prob: float = DynamicsConfig.ideal_prob   # "random": share of episodes on Wrapper.py's SimDrone
+    dyn_delay_frames: float = 3.0   # ... and the longest command delay, in 15 Hz frames
     reward_scale: float = 0.05      # the learner sees reward x this (a crash: -10); logs stay in points
     random_start: bool = False      # start episodes partway along the reference path (RaceVecEnv)
     random_start_prob: float = 0.0   # ... this often; the rest start at the layout's start (0: always the start)
@@ -345,6 +349,8 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
                       images=cfg.images, splat_backend=cfg.splat_backend,
                       random_start=cfg.random_start, random_start_prob=cfg.random_start_prob,
                       random_start_focus=cfg.random_start_focus,
+                      dynamics=DynamicsConfig.make(cfg.dynamics, ideal_prob=cfg.dyn_ideal_prob,
+                                                   delay_s=(0.0, cfg.dyn_delay_frames / 15.0)),
                       noise=LayoutNoise(pos_m=cfg.noise_pos_m, z_m=cfg.noise_z_m, yaw_deg=cfg.noise_yaw_deg,
                                         jitter_m=cfg.noise_jitter_m,
                                         jitter_yaw_deg=cfg.noise_jitter_yaw_deg,
@@ -478,7 +484,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     best_by = cfg.best_by if cfg.best_by != "auto" else ("points" if sched else "return")
     recent = []                                     # finished episodes: (return, points, time, complete,
                                                     # crash, gates, reward terms (len(REWARD_TERMS),), stall,
-                                                    # gate it ended at (on the whole course))
+                                                    # gate it ended at (on the whole course), on SimDrone)
     # where episodes end: of the last 200, the share whose last gate passed (on the whole
     # course, random starts included) is g; a complete run counts every gate (N_LEGS)
     end_gates = list(range(N_LEGS + 1))
@@ -539,7 +545,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                                    bool(info["complete"][w]), bool(info["crashed"][w]),
                                    int(info["gates"][w] - info["start_gate"][w]),
                                    info["reward_terms"][w].copy(), bool(info["stalled"][w]),
-                                   int(info["gates"][w])))
+                                   int(info["gates"][w]), bool(info["ideal"][w])))
                     if cur:
                         cur.ended(w, info["start_gate"][w] == 0, bool(info["complete"][w]))
                     ep_ret[w] = 0.0
@@ -582,6 +588,11 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                   "crash %5.1f%%  stall %5.1f%%  finish %s | kl %.4f std %.2f | gates %.2f (max %d)"
                   % (update, done_steps, fps, R.mean(), P.mean(), 100 * comp.mean(), 100 * crash.mean(), 100 * stall.mean(),
                      "%.1f s" % ft.mean() if len(ft) else "  -  ", stats["kl"], std, gates.mean(), gates.max()))
+            if cfg.dynamics == "random" and recent:     # both kinds of drone must learn
+                on = np.array([e[9] for e in recent])
+                print("          complete on " + ", ".join(
+                    "%s %.0f%% of %d" % (name, 100 * comp[k].mean(), k.sum())
+                    for name, k in (("Wrapper's drone", on), ("random drones", ~on)) if k.any()))
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 print("          random starts now %.1f%%" % (100 * env.random_start_prob))
             if cur:
@@ -682,7 +693,7 @@ def finish_actions(env: RaceVecEnv, actions):
 
 def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=None,
              images=None, splat_backend=None, video=None, video_wh=(960, 540), follow=True,
-             perception_dir=None, camera_only=False):
+             perception_dir=None, camera_only=False, dynamics=None):
     """Fly one episode on each of `worlds` fresh layouts with the mean action; print the
     race result per world as Wrapper.py would. The race ends at the finish line: past the
     last window the drone is flown as policy.RLRacer flies it (finish_actions). video: save world view_world's flight
@@ -707,6 +718,9 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     elif cfg.images == "noise":
         cfg.images = "mjx"          # trained without images: evaluate on real perception
         print("trained on the noisy true layout: evaluating with mjx images (--noise to keep it)")
+    if dynamics:
+        cfg.dynamics = dynamics
+    print("dynamics: %s" % cfg.dynamics)
     if splat_backend:
         cfg.splat_backend = splat_backend
     env = make_env(cfg, PerturbConfig(),
@@ -902,6 +916,14 @@ def main(argv=None):
     ap.add_argument("--view", type=int, default=0, help="with --eval: the world --watch / --video show")
     ap.add_argument("--wide", action="store_true",
                     help="with --watch / --video: the fixed whole-course camera, not the chase camera")
+    ap.add_argument("--dynamics", choices=("nominal", "random", "wrapper"), default=None,
+                    help="the drone flown: one fixed crazyflow drone, a new random one every episode "
+                         "(some of them Wrapper.py's SimDrone), or SimDrone only. Default: random to "
+                         "train, the checkpoint's to --eval")
+    ap.add_argument("--dyn_ideal_prob", type=float, default=PPOConfig.dyn_ideal_prob,
+                    help="--dynamics random: share of episodes on Wrapper.py's SimDrone")
+    ap.add_argument("--dyn_delay_frames", type=float, default=PPOConfig.dyn_delay_frames,
+                    help="--dynamics random: the longest command delay, in 15 Hz frames")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--splat", action="store_true",
                    help="perception sees the splat, boards moved per world (see IMAGES)")
@@ -993,11 +1015,12 @@ def main(argv=None):
         evaluate(a.eval, worlds=a.worlds, watch=a.watch, images=images,
                  splat_backend=a.splat_backend, video=a.video, view_world=a.view,
                  follow=not a.wide, perception_dir=a.perception_video,
-                 camera_only=a.camera_only)
+                 camera_only=a.camera_only, dynamics=a.dynamics)
         return 0
     cfg = PPOConfig(worlds=a.worlds, total_steps=a.steps, rollout=a.rollout, lr=a.lr, seed=a.seed,
                     max_time_s=a.max_time, depth_width=a.depth_width, images=images or "mjx",
-                    splat_backend=a.splat_backend or "auto",
+                    splat_backend=a.splat_backend or "auto", dynamics=a.dynamics or PPOConfig.dynamics,
+                    dyn_ideal_prob=a.dyn_ideal_prob, dyn_delay_frames=a.dyn_delay_frames,
                     random_start=a.random_start, random_start_prob=a.random_start_prob,
                     random_start_decay_steps=int(a.steps if a.random_start_decay_steps is None
                                                  else a.random_start_decay_steps),

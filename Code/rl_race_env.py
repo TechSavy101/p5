@@ -28,6 +28,8 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
    loop in front at 100 Hz: velocity PID -> tilt (<= 20 deg), altitude PID ->
    thrust, yaw rate -> yaw setpoint. The drone therefore lags, tilts and
    overshoots, where Wrapper.py's SimDrone follows the command exactly.
+   With `dynamics` (hover_dynamics.DynamicsConfig) every episode draws a new
+   drone: command delay and lag, gains, thrust, drag; some ARE SimDrone.
 3. SCORING. splat_hitl's GateCourse, built from this world's course_spec, is
    the same object Wrapper.py scores with. It sees the drone's segment over the
    frame, and Wrapper.score() turns the windows passed into race points.
@@ -84,7 +86,9 @@ WHAT THE NETWORK SEES (OBS_DIM numbers, all things the policy may know on race d
               kind one-hot (racing, unknown, finish), run back          4
     the leg after: estimated centre (body / 2) and normal (body x, y)   5
     progress: legs done / legs                                          1
-    the last two actions sent (raw, clipped to [-1, 1]), newest first   8
+    the last 8 frames, newest first: the action sent and the motion    72
+              measured after it (velocity, yaw rate, height), so the
+              network can tell which drone it is flying
 The world's TRUE layout (course_spec) is never an input to the policy. Neither
 are the gate fields of state, which Wrapper.py hides.
 
@@ -106,6 +110,7 @@ still acts on what it may know on race day.
               drone - its point on the path, body frame / 0.5 (+-2)     3
               path points REF_AHEAD_M further on - drone, body / 2      9
               path direction there, body frame (x, y)                   2
+    the drone's true parameters (HoverPlant.params(), DynamicsConfig)   9
   The drone's place on the path is matched within the stretch of the leg it is
   flying to (from the previous opening to the next one, by the course's next
   gate), then tracked: each frame it may move only REF_BACK_M back or REF_FWD_M
@@ -219,7 +224,7 @@ sys.path.insert(0, HERE)
 
 import crazyflow_env as ce                                          # noqa: E402
 from crazyflow.control import Control                               # noqa: E402
-from hover_dynamics import HoverPlant, WrapperCommander, hover_array   # noqa: E402
+from hover_dynamics import DYN_DIM, DynamicsConfig, HoverPlant, WrapperCommander, hover_array   # noqa: E402
 from crazyflow_env import P5CourseEnv, PerturbConfig                # noqa: E402
 from scipy.spatial.transform import Rotation                        # noqa: E402
 from splat_hitl.commands import Limits                              # noqa: E402
@@ -246,8 +251,9 @@ REF_ARC_COST = 0.1              # tie-break: per metre the match moves along the
 REF_MOVING_MS = 0.2             # moving faster than this (horizontal), the match must not
 REF_WRONG_WAY_COST = 0.3        # ... point against the motion (cost added where it does)
 REF_DIM = 1 + 3 + 3 * len(REF_AHEAD_M) + 2
-# critic_obs(): true velocity, the next leg's true centre, normal and distance, the reference path
-PRIV_DIM = 3 + 6 + REF_DIM
+# critic_obs(): true velocity, the next leg's true centre, normal and distance, the reference path,
+# the drone's true parameters
+PRIV_DIM = 3 + 6 + REF_DIM + DYN_DIM
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "look", "info", "close_call", "slow", "smooth",
                 "step", "crash", "finish", "stall", "timeout")
@@ -460,7 +466,7 @@ class RaceVecEnv:
                  splat_backend: str = "auto", contract: Optional[str] = None,
                  random_start: bool = False, random_start_prob: float = 1.0,
                  random_start_focus: float = 0.0,
-                 noise: LayoutNoise = LayoutNoise()):
+                 noise: LayoutNoise = LayoutNoise(), dynamics: Optional[DynamicsConfig] = None):
         """images: what perception is handed.
              "mjx"    depth from MJX ray casting against the MuJoCo boards, depth_width
                       wide; no RGB (crazyflow_env.render_depth_all).
@@ -477,6 +483,9 @@ class RaceVecEnv:
             the racer and the points begin there (see _random_start), so no reward is
             paid for them. info["start_gate"] / info["start_points"]: the legs and points
             credited at each episode's start (0 from the layout's start).
+        dynamics: every episode flies a new drone drawn from these ranges (delay, lag,
+            gains, thrust, drag; some exactly Wrapper.py's SimDrone). None: always the
+            nominal one.
         random_start_focus: the fraction of random starts placed on the stretch before one
             of FOCUS_LEG_NAMES (the window, the turnaround behind it, the first gate back),
             one of them drawn uniformly; the rest are drawn over the whole path.
@@ -493,7 +502,7 @@ class RaceVecEnv:
                                attitude_freq=SIM_FREQ, body_rate_freq=SIM_FREQ,
                                force_torque_freq=SIM_FREQ)
         self.sim = self.env.sim
-        self.plant = HoverPlant(self.env.sim)            # the firmware's hover loop on crazyflow
+        self.plant = HoverPlant(self.env.sim, dynamics=dynamics, seed=seed + 15485863)   # the firmware's hover loop on crazyflow
         self.commanders = [WrapperCommander(self.dt) for _ in range(self.n)]
         self.last_cmd = np.zeros((self.n, 4))           # the HoverCommand sent, for logs
         self.lim = Limits()
@@ -512,7 +521,7 @@ class RaceVecEnv:
             # MJX at all
             self.env.mjx_boards = False
         self.true_legs: List[Optional[list]] = [None] * self.n     # this world's legs (reward, critic)
-        self.history = race_obs.ActionHistory(self.n)              # the last actions, in the obs
+        self.history = race_obs.MotionHistory(self.n)              # actions and motion, in the obs
         self.cobs = np.zeros((self.n, PRIV_DIM), np.float32)       # critic_obs(), as of the last obs
         self.courses: List[Optional[GateCourse]] = [None] * self.n
         self.specs: List[Optional[dict]] = [None] * self.n
@@ -576,7 +585,8 @@ class RaceVecEnv:
                 nxt[w, :3] = np.clip(np.array([c[w] * d[0] + s[w] * d[1], -s[w] * d[0] + c[w] * d[1], d[2]]) / 2.0, -2, 2)
                 nxt[w, 3:5] = c[w] * nrm[0] + s[w] * nrm[1], -s[w] * nrm[0] + c[w] * nrm[1]
                 nxt[w, 5] = np.clip(-d @ nrm / 2.0, -2, 2)
-        out = np.concatenate([body(vel) / 1.5, nxt, self._ref_features(p, yaw)], 1)
+        out = np.concatenate([body(vel) / 1.5, nxt, self._ref_features(p, yaw),
+                              self.plant.params()], 1)
         return out.astype(np.float32)
 
     def _ref_features(self, p, yaw) -> np.ndarray:
@@ -733,7 +743,8 @@ class RaceVecEnv:
             self.clearance[w] = self._clearance(w, p[w]) - self.rcfg.crash_clearance_m
             self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
             self.last_cmd[w] = (0.0, 0.0, 0.0, p[w, 2])
-        self.plant.reset(mask)
+        self.plant.reset(mask)                           # and a new drone, with `dynamics`
+        self.history.observe(p, v, yaw, self.dt, mask)
         self._perceive(mask, p, v, yaw)
         return self._obs(p, v, yaw)
 
@@ -1036,7 +1047,7 @@ class RaceVecEnv:
         """Every world's observation (race_obs.build_obs, the one RLRacer builds); also
         updates the critic's privileged inputs (critic_obs()) to match it."""
         self.cobs = self._critic_obs(p, yaw)
-        past = self.history.past
+        past = self.history.features()
         return np.stack([race_obs.build_obs(self.racers[w], p[w], v[w], yaw[w], self.seen[w], past[w])
                          for w in range(self.n)])
 
@@ -1048,7 +1059,7 @@ class RaceVecEnv:
 
         # 1. the command Wrapper.py would send for this action, from each drone's own pose
         cmds = [self.commanders[w].command(a[w], yaw0[w]) for w in range(self.n)]
-        a_prev = self.history.past[:, 0].copy()          # the last action sent (zeros: none yet)
+        a_prev = self.history.last.copy()          # the last action sent (zeros: none yet)
         first = self.t == 0.0                            # an episode's first frame: no smooth charge
         self.last_cmd = hover_array(cmds)
         self.history.push(a)                            # in the next observation
@@ -1063,6 +1074,8 @@ class RaceVecEnv:
         p, _, yaw = self._states()
         self.vel = (p - p0) / self.dt                   # measured, as the runtime does
         v = self.vel.copy()
+
+        self.history.observe(p, v, yaw, self.dt)
 
         # 3. crashes and scoring
         gaps = self._gaps(p0, p)                        # left to the crash boundary, over the frame
@@ -1159,7 +1172,7 @@ class RaceVecEnv:
 
         info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
                     touched=touched, outside=outside, low=low, stalled=stalled, timed_out=out_of_time, clearance=self.clearance.copy(),
-                    detected=self.seen.copy(),
+                    detected=self.seen.copy(), ideal=self.plant.ideal.copy(),
                     # the episode's detections so far (a world that ended is reset below)
                     n_detections=np.array([r.n_detections for r in self.racers]),
                     n_accepted=np.array([r.n_accepted for r in self.racers]))

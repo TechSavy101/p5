@@ -53,10 +53,14 @@ echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"
 echo "starts: $STARTS"
+# The drone: a new one every episode (hover_dynamics.DynamicsConfig: delay, lag, gains,
+# thrust, drag), a quarter of them exactly Wrapper.py's SimDrone, which the race is tested on.
+DYNAMICS="--dynamics random --dyn_ideal_prob 0.25 --dyn_delay_frames 3"
+echo "dynamics: $DYNAMICS"
 OUT="runs/$RUN"
 mkdir -p "$OUT"
 set +e
-"$PY" Code/train_racer.py $REWARD $SCHEDULE $STARTS $NOISE --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
+"$PY" Code/train_racer.py $REWARD $SCHEDULE $STARTS $NOISE $DYNAMICS --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
 STATUS=${PIPESTATUS[0]}
 set -e
 
