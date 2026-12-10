@@ -584,6 +584,10 @@ class FinalRacer(Policy):
             jump = np.linalg.norm(e.lateral(cd)) + 0.5 * abs(e.along(cd))
             accepted = np.dot(nd, e.n) >= math.cos(math.radians(40.0)) and \
                 jump <= (JUMP_LOCKED if e.hits >= HITS_LOCK else JUMP_UNLOCKED)
+            if not det.get("normal_ok", True):
+                # a partial view (perception.SEEN_FRAC): the plane was fitted on a thin
+                # strip of board. Its position counts, its direction does not
+                nd = e.n.copy()
         if not accepted:
             det["mask"] = None                                  # only accepted detections in the FPV
             det["corners"] = None

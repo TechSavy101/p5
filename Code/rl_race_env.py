@@ -1056,15 +1056,17 @@ class RaceVecEnv:
     def _sight(self, w, k, p, yaw, cam_R=None):
         """Would the finder get a detection of world w's leg k from a camera at p? cam_R:
         its camera -> world rotation (x right, y down, z forward); None: level at yaw.
-        None: no. Otherwise (u_ok, v_ok): the image axes (horizontal, vertical) its
-        position is trusted along, as perception._clip_trust() gives them.
+        None: no. Otherwise (u_ok, v_ok, normal_ok): the image axes (horizontal,
+        vertical) its position is trusted along, as perception._clip_trust() gives them,
+        and whether its plane is good enough to steer by (not a partial view).
 
         The TRUE hole (the opening of a racing window; the bounding box of the unknown
         window's) is projected, cut to the image, and put to the finder's own tests:
           * what is left must hold a circle of MIN_RADIUS_M (this also refuses a board
             seen too obliquely);
-          * cut along one axis, at least SEEN_FRAC of the hole's extent along it must
-            be in view; cut along both (a corner), no detection;
+          * cut along one axis, at least SEEN_MIN of the hole's extent along it must
+            be in view (under SEEN_FRAC: a partial view, its normal unused); cut along
+            both (a corner), no detection;
           * an axis the frame cuts is not trusted; the other one only if the rest is a
             rectangle whose centroid the cut does not move. The unknown window's hole
             is irregular, so any cut refuses it;
@@ -1106,9 +1108,12 @@ class RaceVecEnv:
         sides = {(0, 1): on_frame(0, 1, tx), (0, -1): on_frame(0, -1, tx),
                  (1, 1): on_frame(1, 1, ty), (1, -1): on_frame(1, -1, ty)}
         cut = (sides[0, 1] or sides[0, -1], sides[1, 1] or sides[1, -1])
+        seen = 1.0
         if any(cut):
             area, cen = _poly_area_centroid(img)
-            if all(cut) or board.holes or area / (size[0] * size[1]) < perception.RECT_FILL:
+            # the fill of the bounding box aligned with the board (perception._clip_trust)
+            box = np.prod([np.ptp(a) for a in perception.roll_aligned(img[:, 0], img[:, 1], Rc)])
+            if all(cut) or board.holes or area / box < perception.RECT_FILL:
                 return None
             ax = 0 if cut[0] else 1                         # the cut axis; the other may be trusted
             # perception._seen_frac: the share of the hole's extent along the cut axis left
@@ -1117,7 +1122,8 @@ class RaceVecEnv:
             t = ((o - p) @ R[:, 0]) / (ray @ R[:, 0])
             yz = ((p + t[:, None] * ray - o) @ R)[:, 1:]
             full = (y1 - y0, z1 - z0)[ax]
-            if np.ptp(yz[:, ax]) / full < perception.SEEN_FRAC:
+            seen = np.ptp(yz[:, ax]) / full
+            if seen < perception.SEEN_MIN:
                 return None
             rest = img                                      # crop a little more on the cut sides
             for sign in (1, -1):
@@ -1131,7 +1137,7 @@ class RaceVecEnv:
                 return None
         if self._occluded(w, board.name, o, R[:, 0], p, Rc, lo, hi) > OCCLUDED_MAX:
             return None
-        return not cut[0], not cut[1]
+        return not cut[0], not cut[1], seen >= perception.SEEN_FRAC
 
     def _occluded(self, w, board_name, o, n, p, Rc, lo, hi) -> float:
         """The share of the image box lo..hi (unit depth, camera Rc; the visible hole of the
@@ -1201,11 +1207,13 @@ class RaceVecEnv:
         if abs(float(m_n[2])) > perception.MAX_TILT:
             return None                                     # the board looks tilted: no detection
         m_n = np.array([m_n[0], m_n[1], 0.0]) / max(math.hypot(m_n[0], m_n[1]), 1e-9)
+        trust, normal_ok = trust[:2], trust[2]
         det = {"centre": m_c, "centroid": m_c, "normal": m_n, "trust": trust, "range_m": dist,
+               "normal_ok": normal_ok,
                # the image's horizontal and vertical on the (upright) board
                "axes": (np.array([m_n[1], -m_n[0], 0.0]), np.array([0.0, 0.0, -1.0]))}
         seen = r.locate(det, None, None)
-        if seen is not None and not self.noise.fuse and all(trust):
+        if seen is not None and not self.noise.fuse and all(trust) and normal_ok:
             e.c, e.n = m_c.copy(), m_n.copy()               # each detection replaces the estimate
             seen = e.c.copy()
         return seen

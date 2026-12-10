@@ -30,8 +30,9 @@ recover from SEA-RAFT optical flow in P4. ApertureFinder.find() does:
        window (P4's furthest: the gap the drone fits). Under MIN_RADIUS_M:
        nothing to fly through.
   8b.  Enough of the hole in view: one the image frame cuts must still show
-       SEEN_FRAC of its square (a strip of the opening gives a poor plane and
-       depth), and one cut along both axes (a corner) is no detection.
+       SEEN_MIN of its square, and one cut along both axes (a corner) is no
+       detection. Under SEEN_FRAC it is a partial view: the plane fitted on the
+       thin strip of board left is poor, so its normal is flagged as unusable.
   9.   The circle centre's pixel ray meets the board plane at the opening's
        centre in the world; the plane's normal is the direction to fly through.
 
@@ -67,11 +68,14 @@ CLIP_MAX = 0.03                         # a hole edge cut by the image frame ove
 RECT_FILL = 0.88                        # a cut hole filling at least this much of its bounding box
                                         # is a rectangle (racing opening: >= 0.92 cut, in the sim; the
                                         # unknown window's hole: <= 0.84): only then is the uncut axis kept
-SEEN_FRAC = 0.65                        # a hole the frame cuts along one axis must show at least this
+SEEN_MIN = 0.40                         # a hole the frame cuts along one axis must show at least this
                                         # much of its square: visible extent along the cut axis over the
                                         # extent along the uncut one (metres on the board). Both axes cut
                                         # (a corner of the opening): no detection. The unknown window,
                                         # irregular and wider than tall, is refused whenever it is cut anyway
+SEEN_FRAC = 0.65                        # ... and under this much it is a partial view: a strip of the
+                                        # opening, on a thin strip of board, whose plane is poor (7 deg off
+                                        # in HITL test_2): its position is used, its normal is not
 CROP_FRAC = 0.15                        # clip test: crop this much more of the hole on the cut side
 CROP_TOL_M = 0.02                       # ... and an axis whose centroid then moves more than this
                                         # (at the board) is not trusted either
@@ -110,6 +114,17 @@ def cam_to_world_rot(yaw):
     left = np.array([-s, c, 0.0])
     up = np.array([0.0, 0.0, 1.0])
     return np.stack([-left, -up, fwd], axis=1)
+
+
+def roll_aligned(x, y, R):
+    """Image points (x right, y down) turned by the camera's roll (R: camera ->
+    world), so that world up points straight up the image: a board's edges are
+    then (near) aligned with the axes. Level camera: unchanged. Returns (x', y')."""
+    up = np.asarray(R, float).T @ np.array([0.0, 0.0, 1.0])  # world up, camera frame
+    phi = math.atan2(up[0], -up[1])                           # its image direction (0: straight up)
+    c, s = math.cos(phi), math.sin(phi)
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    return c * x + s * y, -s * x + c * y
 
 
 # --------------------------------------------------------------------------- #
@@ -167,7 +182,9 @@ class ApertureFinder:
         "radius_m" (inscribed circle), "range_m" (camera depth of the centre),
         "clip" (fraction of the hole's top, bottom, left, right edges cut by the
         image frame), "seen" (how much of the hole is in view, see
-        _seen_frac; under SEEN_FRAC there is no detection), "touches_edge",
+        _seen_frac; under SEEN_MIN there is no detection), "normal_ok"
+        (seen >= SEEN_FRAC: the plane is fitted on enough board to steer by;
+        otherwise use the position only), "touches_edge",
         "n_holes", "inliers", and for the FPV
         video "mask" (H, W) and "corners" (the circle as pixel points).
         """
@@ -367,8 +384,8 @@ class ApertureFinder:
         clip = (mask[0].sum() / bw, mask[-1].sum() / bw,        # top, bottom
                 mask[:, 0].sum() / bh, mask[:, -1].sum() / bh)  # left, right
         seen = self._seen_frac(mask, clip, ok_plane, p0, t_plane, ray_w, pn)
-        if seen < SEEN_FRAC:
-            return None                                         # a strip or a corner of the opening
+        if seen < SEEN_MIN:
+            return None                                         # a thin strip or a corner of the opening
         trust, axes = self._clip_trust(mask, clip, ys, xs, cy, cx, float(t_plane[vy, ux]) / f_sub,
                                        p0, R, K, s, pn, pd, centroid_w)
 
@@ -385,6 +402,7 @@ class ApertureFinder:
                      "dist": dt, "chosen": mask, "step": s, "circle": (ux, vy, r_px)}
         return {"centre": centre_w, "centroid": centroid_w, "normal": pn, "radius_m": r_m, "range_m": float(t),
                 "touches_edge": touches, "clip": clip, "trust": trust, "axes": axes, "seen": seen,
+                "normal_ok": seen >= SEEN_FRAC,
                 "n_holes": int(nh), "inliers": int(best_cnt),
                 "mask": mask_full, "corners": pts_draw}
 
@@ -504,7 +522,11 @@ class ApertureFinder:
         cut_v, cut_u = top or bottom, left or right
         u_ok, v_ok = not cut_u, not cut_v
         if cut_u or cut_v:
-            fill = len(ys) / float((ys.max() - ys.min() + 1) * (xs.max() - xs.min() + 1))
+            # fill of the bounding box aligned with the board, not the image: a rolled
+            # camera turns the opening in the image, and a turned square fills only
+            # ~cos/(1 + sin) of an upright box. Turn the pixels back by the roll
+            # (the image direction of world up, at the image centre)
+            fill = len(ys) / float(np.prod([np.ptp(a) + 1 for a in roll_aligned(xs, ys, R)]))
             if fill < RECT_FILL:
                 u_ok = v_ok = False
 
