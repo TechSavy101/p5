@@ -43,7 +43,8 @@ NOISE=""
 # Reward schedule: over the whole run (--reward_ramp_steps, 0: total steps) each term
 # below moves linearly from its _start value to the value in REWARD: jerk penalties
 # 0 -> full (learn to pass the gates first, then fly smoothly), the crash penalty -50 -> -300.
-# best.pkl is then chosen by race points, not return. The close-call penalty goes 0 -> full.
+# best.pkl is then chosen by race points, not return. The close-call penalty goes 0 -> full,
+# and so does the slow penalty (hovering is not charged while the drone learns to fly safely).
 # Curriculum: the courses start with the windows on one straight line, close together, and
 # spread out to the real layout and its full --shift and --yaw, one of 20 stages each time
 # 85% of the drones have flown the whole course (--curriculum_pass). Half the courses
@@ -56,7 +57,7 @@ NOISE=""
 # facing term, --align_weight 0). It only pays once a window is in view, so --look_penalty
 # charges up to 2 a frame the next window goes undetected because the camera
 # points to its side or the drone flies too far above or below it.
-SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --curriculum_start 0 --curriculum_stages 20 --curriculum_pass 0.85 --mirror_prob 0.5"
+SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --slow_penalty_start 0 --curriculum_start 0 --curriculum_stages 20 --curriculum_pass 0.85 --mirror_prob 0.5"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"

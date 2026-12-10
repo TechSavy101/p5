@@ -116,6 +116,7 @@ class PPOConfig:
     crash_penalty_start: Optional[float] = None
     align_weight_start: Optional[float] = None
     close_call_penalty_start: Optional[float] = None
+    slow_penalty_start: Optional[float] = None
     reward_ramp_steps: int = 0              # 0: total_steps
     # curriculum: the course's difficulty, 0 (the windows on one straight line, close together,
     # never moved) to 1 (the training map, PerturbConfig's full randomness). It starts at
@@ -389,7 +390,8 @@ def set_log_std(agent: "PPO", value: float):
     agent.params = type(p)({**p, "params": inner})
 
 
-SCHEDULED_TERMS = ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight", "close_call_penalty")
+SCHEDULED_TERMS = ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight", "close_call_penalty",
+                   "slow_penalty")
 
 
 def reward_schedule(cfg: PPOConfig) -> dict:
@@ -1122,6 +1124,7 @@ def main(argv=None):
                     crash_penalty_start=a.crash_penalty_start,
                     align_weight_start=a.align_weight_start,
                     close_call_penalty_start=a.close_call_penalty_start,
+                    slow_penalty_start=a.slow_penalty_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
                     curriculum_start=a.curriculum_start, curriculum_stages=a.curriculum_stages,
                     curriculum_pass=a.curriculum_pass, crash_within_curriculum=a.crash_within_curriculum,
