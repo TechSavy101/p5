@@ -146,6 +146,15 @@ CONFIRM_M = 0.08                        # the map is replaced only when two dete
 CONFIRM_PER_M = 0.04                    # ... this + this per metre of range (in-plane + half along), m
 CONFIRM_DEG = 10.0                      # ... and their normals within this
 BACK_SHIFT_MAX = 0.12                   # run back: max move of the outbound measurement, m
+# camera tilt: the runtime reports the yaw only, but its camera rolls and pitches with the
+# drone (the HITL renders at the full attitude). A hover controller points its thrust along
+# the acceleration it makes, so TiltEstimate guesses the thrust axis from the last measured
+# acceleration and the last two velocity errors it was commanded to close
+G_MS2 = 9.81
+TILT_W = (0.72, 0.55, 0.34)             # a = w0 * dv/dt + w1 * (u[k-1] - v) + w2 * (u[k-2] - v): fit to
+                                        # HoverPlant, 16 random drones: 3.5 deg median error, 6.9 at p90
+                                        # (assuming a level camera: 14.4 and 20.9)
+TILT_MAX_DEG = 35.0                     # an estimate is never tilted further than this
 SCAN_S = 6.0                            # seconds of yaw sweep before flying on the prior alone
 
 
@@ -169,8 +178,73 @@ def pixel_to_camera(u, v, depth_m, K):
     return np.stack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z], axis=-1)
 
 
+class TiltEstimate:
+    """The camera's roll and pitch, which the runtime does not report (TILT_W).
+
+    Each frame: update(v, t) with the measured velocity before perception, and
+    command(v_world) with the velocity sent after it. camera_R(yaw) is then the
+    camera -> world rotation (x right, y down, z forward) for ApertureFinder.find().
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.v = None                   # the last measured velocity (xy) and its time
+        self.t = None
+        self.a = np.zeros(2)            # measured acceleration (xy)
+        self.u = [None, None]           # the last two world velocity commands (xy), newest first
+
+    def update(self, v_world, t_s):
+        v = np.asarray(v_world, float)[:2].copy()
+        t = float(t_s)
+        if self.v is None or self.t is None:
+            self.a = np.zeros(2)
+        elif t > self.t:
+            self.a = (v - self.v) / float(np.clip(t - self.t, 1.0 / 60.0, 0.2))
+        else:
+            return                      # the same frame again: keep what we had
+        self.v, self.t = v, t
+
+    def command(self, v_world):
+        self.u = [np.asarray(v_world, float)[:2].copy(), self.u[0]]
+
+    def accel(self) -> np.ndarray:
+        """The horizontal acceleration the thrust is tilted for (m/s^2, world xy)."""
+        if self.v is None:
+            return np.zeros(2)
+        a = TILT_W[0] * self.a
+        for w, u in zip(TILT_W[1:], self.u):
+            if u is not None:
+                a = a + w * (u - self.v)
+        lim = G_MS2 * math.tan(math.radians(TILT_MAX_DEG))
+        n = float(np.linalg.norm(a))
+        return a * (lim / n) if n > lim else a
+
+    def camera_R(self, yaw) -> np.ndarray:
+        a = self.accel()
+        return tilted_cam_rot(yaw, np.array([a[0], a[1], G_MS2]))
+
+
+def tilted_cam_rot(yaw, up):
+    """Camera -> world rotation (x right, y down, z forward) of a camera looking along the
+    body's x, for a body R = Rz(yaw) Ry(pitch) Rx(roll) (the yaw Vicon reports) whose z axis
+    (thrust) points along `up`."""
+    z = np.asarray(up, float) / max(np.linalg.norm(up), 1e-12)
+    c, s = math.cos(yaw), math.sin(yaw)
+    zh = np.array([c * z[0] + s * z[1], -s * z[0] + c * z[1], z[2]])     # in the heading frame
+    roll = -math.asin(float(np.clip(zh[1], -1.0, 1.0)))
+    pitch = math.atan2(zh[0], zh[2])
+    cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
+    Rb = np.array([[c * cp, c * sp * sr - s * cr, c * sp * cr + s * sr],
+                   [s * cp, s * sp * sr + c * cr, s * sp * cr - c * sr],
+                   [-sp, cp * sr, cp * cr]])
+    return np.stack([-Rb[:, 1], -Rb[:, 2], Rb[:, 0]], axis=1)
+
+
 def camera_to_world(p_cam, state):
-    """Camera frame -> world. Uses the yaw only; roll and pitch are a few degrees."""
+    """Camera frame -> world, level camera (yaw only). The finder itself uses the
+    estimated tilt (TiltEstimate) instead."""
     p = np.asarray(p_cam, float)
     body = np.stack([p[..., 2], -p[..., 0], -p[..., 1]], axis=-1)        # FLU
     c, s = math.cos(state.yaw_rad), math.sin(state.yaw_rad)
@@ -315,6 +389,9 @@ class FinalRacer(Policy):
         self.yawc = YawController(kp=2.5, max_rate=YAW_RATE_MAX)           # P3 yaw controller
         self.hold_ctrl = PositionController(max_speed=0.3, max_climb=0.3)   # P2b PID, for hovering
         self.priors = self._make_priors()   # {window name: (centre, normal)}: the map, maybe jittered
+        # the camera rolls and pitches with the drone (the HITL and training render it so):
+        # back-project with TiltEstimate. False for a level camera (Wrapper.py's SimDrone)
+        self.camera_tilt = True
         self.reset()
 
     def reset(self):
@@ -340,6 +417,7 @@ class FinalRacer(Policy):
         self.missed_at = None       # where the last window's plane was crossed outside its opening
         self.n_missed = 0           # how often that happened
         self.p_last = None          # the position advance_legs() last saw
+        self.tilt = TiltEstimate()  # the camera's roll and pitch (TILT_W)
 
     @property
     def next_leg(self):
@@ -458,7 +536,11 @@ class FinalRacer(Policy):
         locked = e.hits >= HITS_LOCK
         # search box around the estimate: wide until the window is locked, then tight,
         # so the next board down the course is never picked up
-        return self.finder.find(depth_m, p, float(state.yaw_rad), e.c, e.n, rgb=rgb,
+        # the camera tilts with the drone: back-project with the estimated attitude
+        # (TiltEstimate), unless a sim that knows the true one set finder.camera_pose
+        cam_R = (self.tilt.camera_R(float(state.yaw_rad))
+                 if self.camera_tilt and self.finder.camera_pose is None else None)
+        return self.finder.find(depth_m, p, float(state.yaw_rad), e.c, e.n, rgb=rgb, cam_R=cam_R, cam_pos=p,
                                 gate_along=0.35 if locked else 0.6,
                                 gate_side=0.8 if locked else 1.0,
                                 gate_up=0.7 if locked else 0.9)
@@ -805,6 +887,7 @@ class FinalRacer(Policy):
         if self.K is None:
             h, w = obs.depth_m.shape
             self.K = camera_matrix(w, h)
+        self.tilt.update(state.velocity_ms, state.t_s)       # before perception
 
         leg = self.next_leg
         det = None
@@ -916,6 +999,7 @@ class FinalRacer(Policy):
 
         v_world = self.fence(v_world, state)                    # never out of the flight box
         yaw_rate = self.yaw_command(yaw, yaw_des, t)
+        self.tilt.command(v_world)
         self.t_prev = t
         ######## END TODO ########
 
@@ -996,6 +1080,7 @@ class RLRacer(FinalRacer):
         yaw, t = float(state.yaw_rad), float(state.t_s)
         self.history.observe(p, v, yaw, 1.0 / 15.0 if self.t_seen is None else t - self.t_seen)
         self.t_seen = t
+        self.tilt.update(v, t)                                  # before perception
 
         # 1. leg bookkeeping and mode, before perception (as in training)
         mode_was, leg_was = self.mode, self.leg
@@ -1022,6 +1107,7 @@ class RLRacer(FinalRacer):
         if out is not None:
             v_world, yaw_rate = out
             self.t_prev = t
+            self.tilt.command(v_world)
             self.history.push([*(world_to_body(v_world, yaw) / self.ro.ACTION_SCALE),
                                yaw_rate / self.ro.MAX_YAW_RATE])
         else:
@@ -1037,6 +1123,7 @@ class RLRacer(FinalRacer):
             self.history.push(sent)
             self.target = self.estimate(self.leg).c.copy()
             self.note_command(v_world, yaw_rate, t)
+            self.tilt.command(v_world)
 
         if self.fpv is not None:
             self.fpv.add(obs.rgb, obs.depth_m,

@@ -872,18 +872,29 @@ class P5CourseEnv:
             # one world's d.cam_xmat / cam_xpos: (n_cams, 3, 3) / (n_cams, 3)
             return cast(d, d.cam_xpos[cam], d.cam_xmat[cam] * flip)
 
+        @jax.jit
+        def depth_rot(d, pos, Rcw):
+            return cast(d, pos, Rcw)
+
+        self._depth_rot_all_fn = jax.jit(jax.vmap(depth_rot))      # every world, given poses
         return depth, depth_cam
 
-    def render_depth_all(self, positions=None, yaws=None, return_pose=False):
+    def render_depth_all(self, positions=None, yaws=None, return_pose=False, rotations=None):
         """Every world's depth image at once, (n_worlds, H, W).
 
         No pose given: from each drone's onboard camera, roll, pitch and yaw
         included. Given positions and/or yaws (the rest from the drones): a level
-        camera there. With return_pose, also the camera positions (n, 3) and
-        camera -> world rotations (n, 3, 3) to hand to ApertureFinder.find().
+        camera there. Given positions and rotations (n, 3, 3), camera -> world in
+        the OpenCV basis: that camera. With return_pose, also the camera positions
+        (n, 3) and camera -> world rotations (n, 3, 3) to hand to ApertureFinder.find().
         """
         self._sync()
-        if positions is None and yaws is None:
+        if rotations is not None:
+            if positions is None:
+                positions = np.asarray(self.sim.data.states.pos[:, 0])
+            out = self._depth_rot_all_fn(self.sim.mjx_data, jnp.asarray(positions, jnp.float32),
+                                         jnp.asarray(rotations, jnp.float32))
+        elif positions is None and yaws is None:
             out = self._depth_cam_all_fn(self.sim.mjx_data)
         else:
             st = self.sim.data.states

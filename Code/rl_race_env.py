@@ -37,11 +37,15 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
    its motion half:
         det  = racer.detect_window(...) or racer.find_gap(...)   # by leg kind
         seen = racer.locate(det, depth, state)
+   The camera tilts with the drone but the racer is told the yaw only, as in flight:
+   it back-projects with its own guess of the roll and pitch (policy.TiltEstimate,
+   from the measured acceleration and the commands sent). In "noise" the guess's
+   error moves the measurement, and a board it makes look tilted is not detected.
    They run on this world's camera image, by `images`:
      "mjx"    depth only, MJX rays against the MuJoCo boards
               (crazyflow_env.render_depth_all, depth_width wide, default 96 x 64),
-              from a level camera at the drone's position and yaw (no roll or
-              pitch: what the policy assumes in flight);
+              from the camera at the drone's position with its full attitude, roll
+              and pitch included, as the HITL renders it;
      "splat"  RGB + depth from the Gaussian splat with this world's boards moved
               to its layout (splat_worlds.py), rendered as Wrapper.py renders,
               at the contract's size (p5_contract.json: 320 x 213);
@@ -50,7 +54,7 @@ WHAT EACH STEP DOES (15 Hz, the P5 loop rate)
               large random offset per episode (centre and yaw, shared by its
               front and back legs) and each update a little jitter on top. An
               opening is detected when the finder would detect it (_sight: the
-              true hole in a level camera, the contract's FOV and aspect, put
+              true hole in the tilted camera, the contract's FOV and aspect, put
               to the finder's own tests; a racing window cut on one image axis
               still counts along the other, and other boards block the view),
               within NOISE_RANGE_M, ahead of its plane, and the racer would
@@ -695,6 +699,7 @@ class RaceVecEnv:
         detect it, or could not by turning or climbing; at most 1."""
         out = np.zeros(self.n)
         side_edge, up_edge = math.atan(self.tan_x), math.atan(self.tan_y)   # the image's edges
+        Rc = self._cam_R()                                  # the cameras as they are, tilted
         for w in range(self.n):
             r = self.racers[w]
             leg = r.next_leg
@@ -703,7 +708,7 @@ class RaceVecEnv:
             e = race_obs.peek_estimate(r, r.leg)            # never creates one
             if e.frozen or -e.along(p[w]) <= racer_mod.NO_DETECT_RANGE:
                 continue                                    # _find_opening() would not look
-            if self._finder_sees(w, r.leg, p[w], yaw[w]) is not None:
+            if self._finder_sees(w, r.leg, p[w], yaw[w], Rc[w]) is not None:
                 continue                                    # detected, but locate() refused it
             c = self.true_legs[w][r.leg].centre
             d = c - p[w]
@@ -717,6 +722,12 @@ class RaceVecEnv:
             high = min(up / up_edge, 1.0)
             out[w] = 1.0 - (1.0 - side) * (1.0 - high)
         return out
+
+    def _cam_R(self) -> np.ndarray:
+        """(n, 3, 3) each drone's TRUE camera -> world rotation (x right, y down, z forward),
+        roll and pitch included: the camera looks along the body's x, at its centre."""
+        Rb = Rotation.from_quat(np.asarray(self.sim.data.states.quat[:, 0])).as_matrix()
+        return np.stack([-Rb[:, :, 1], -Rb[:, :, 2], Rb[:, :, 0]], axis=2)
 
     def _states(self):
         """Position, MEASURED velocity (self.vel, see __init__) and yaw of every world."""
@@ -930,20 +941,24 @@ class RaceVecEnv:
         return box_clearance(p, *self.obstacles[w][:3])
 
     # ------------------------------------------------------------------ perception (FinalRacer)
-    def image(self, w, p, yaw, depth_all=None):
+    def image(self, w, p, yaw, depth_all=None, cam_R=None):
         """World w's camera image now: (rgb or None, depth (H, W) metres).
 
-        Both sources are a LEVEL camera at the drone's position and yaw, the pose
-        the finder assumes by default and the one FinalRacer / RLRacer assume in
-        flight: the drone's roll and pitch are not modelled.
+        Both sources are the camera at the drone's position with its full attitude
+        (cam_R, camera -> world; default the drone's true one, _cam_R()), as the
+        HITL renders it. The racer is told the yaw only and back-projects with its
+        own estimate of the roll and pitch (policy.TiltEstimate), as in flight.
         MJX: only the boxes' depth, no RGB; depth_all is the (n_worlds, H, W) stack
-        render_depth_all(p, yaw) made for this frame. Splat: rendered at (p, yaw)."""
+        render_depth_all made for this frame. Splat: rendered at p and that attitude."""
+        if cam_R is None:
+            cam_R = self._cam_R()[w]
         if self.splat is None:
             if depth_all is None:
-                depth_all = self.env.render_depth_all(positions=p, yaws=yaw)
+                depth_all = self.env.render_depth_all(positions=p, rotations=self._cam_R())
             return None, depth_all[w]
         t0 = time.perf_counter()
-        rgb, dep = self.splat.render(w, p[w], yaw[w])
+        Rb = np.stack([cam_R[:, 2], -cam_R[:, 0], -cam_R[:, 1]], axis=1)    # body FLU -> world
+        rgb, dep = self.splat.render(w, p[w], yaw[w], rpy=Rotation.from_matrix(Rb).as_euler("xyz"))
         self.render_s += time.perf_counter() - t0
         return rgb, dep
 
@@ -993,13 +1008,15 @@ class RaceVecEnv:
         image is taken from it); pm, v, ym: the measured pose and velocity (StateNoise),
         all the racer is told."""
         t0 = time.perf_counter()
-        # level camera at each drone's position and yaw (see image())
-        depth = (self.env.render_depth_all(positions=p, yaws=yaw)
+        # the camera at each drone's position, with its full attitude (see image())
+        Rc = self._cam_R()
+        depth = (self.env.render_depth_all(positions=p, rotations=Rc)
                  if self.images == "mjx" else None)
         self.render_s += time.perf_counter() - t0
         for w in np.flatnonzero(mask):
             r = self.racers[w]
             state = self._policy_state(w, pm, v, ym)
+            r.tilt.update(v[w], self.t[w])                  # as act() does, before perception
             # the leg bookkeeping act() keeps (crossing the ESTIMATED plane), the
             # freeze follow_leg() applies D_COMMIT before the opening, and the mode
             leg = race_obs.advance_legs(r, pm[w])
@@ -1012,9 +1029,9 @@ class RaceVecEnv:
                 self.seen[w] = False
                 continue
             if self.noise is not None:
-                seen = self._noisy_estimate(w, r, p[w], yaw[w], pm[w], ym[w])
+                seen = self._noisy_estimate(w, r, p[w], yaw[w], pm[w], ym[w], Rc[w])
             else:
-                rgb, dep = self.image(w, p, yaw, depth)
+                rgb, dep = self.image(w, p, yaw, depth, Rc[w])
                 if leg.kind == "racing":
                     det = r.detect_window(rgb, dep, state)
                 else:
@@ -1023,20 +1040,22 @@ class RaceVecEnv:
             # -------------------------------------------------------------------
             self.seen[w] = seen is not None
 
-    def _finder_sees(self, w, k, p, yaw):
+    def _finder_sees(self, w, k, p, yaw, cam_R=None):
         """_sight() for a drone before leg k's TRUE plane and within NOISE_RANGE_M of it;
         None (no detection) elsewhere."""
         tl = self.true_legs[w][k]
         d = tl.centre - p
         if d[0] * tl.normal[0] + d[1] * tl.normal[1] <= 0.0:
             return None                                     # past its plane
-        rng_ = math.cos(yaw) * d[0] + math.sin(yaw) * d[1]  # depth along the optical axis
+        Rc = perception.cam_to_world_rot(yaw) if cam_R is None else cam_R
+        rng_ = float(d @ Rc[:, 2])                          # depth along the optical axis
         if rng_ <= 1e-6 or rng_ > NOISE_RANGE_M:
             return None
-        return self._sight(w, k, p, yaw)
+        return self._sight(w, k, p, yaw, Rc)
 
-    def _sight(self, w, k, p, yaw):
-        """Would the finder get a detection of world w's leg k from a level camera at p, yaw?
+    def _sight(self, w, k, p, yaw, cam_R=None):
+        """Would the finder get a detection of world w's leg k from a camera at p? cam_R:
+        its camera -> world rotation (x right, y down, z forward); None: level at yaw.
         None: no. Otherwise (u_ok, v_ok): the image axes (horizontal, vertical) its
         position is trusted along, as perception._clip_trust() gives them.
 
@@ -1060,12 +1079,13 @@ class RaceVecEnv:
             (hw, hh), (_, oy, oz) = np.asarray(board.opening_wh) / 2.0, board.opening_offset
             y0, z0, y1, z1 = oy - hw, oz - hh, oy + hw, oz + hh
         q = np.array([(0.0, y0, z0), (0.0, y1, z0), (0.0, y1, z1), (0.0, y0, z1)]) @ R.T + o - p
-        c, s = math.cos(yaw), math.sin(yaw)
-        fwd = c * q[:, 0] + s * q[:, 1]                     # depth along the optical axis
+        Rc = perception.cam_to_world_rot(yaw) if cam_R is None else np.asarray(cam_R, float)
+        qc = q @ Rc                                         # camera frame: x right, y down, z forward
+        fwd = qc[:, 2]                                      # depth along the optical axis
         if fwd.min() < 0.05:
             return None
         # the image plane at unit depth: x right, y down
-        img = np.stack([(s * q[:, 0] - c * q[:, 1]) / fwd, -q[:, 2] / fwd], 1)
+        img = qc[:, :2] / fwd[:, None]
         tx, ty = self.tan_x, self.tan_y
         for axis, sign, lim in ((0, 1, tx), (0, -1, tx), (1, 1, ty), (1, -1, ty)):
             img = _clip_poly(img, axis, sign, lim)
@@ -1099,17 +1119,17 @@ class RaceVecEnv:
             moved = abs(_poly_area_centroid(rest)[1][1 - ax] - cen[1 - ax]) * depth
             if moved > perception.CROP_TOL_M:
                 return None
-        if self._occluded(w, board.name, o, R[:, 0], p, c, s, lo, hi) > OCCLUDED_MAX:
+        if self._occluded(w, board.name, o, R[:, 0], p, Rc, lo, hi) > OCCLUDED_MAX:
             return None
         return not cut[0], not cut[1]
 
-    def _occluded(self, w, board_name, o, n, p, c, s, lo, hi) -> float:
-        """The share of the image box lo..hi (unit depth; the visible hole of the board at o,
-        normal n) in which another board or a stand is nearer than that board."""
+    def _occluded(self, w, board_name, o, n, p, Rc, lo, hi) -> float:
+        """The share of the image box lo..hi (unit depth, camera Rc; the visible hole of the
+        board at o, normal n) in which another board or a stand is nearer than that board."""
         cs, Rs, hss, owner = self.obstacles[w]
         g = (np.arange(OCCLUSION_GRID) + 0.5) / OCCLUSION_GRID
         x, y = (v.ravel() for v in np.meshgrid(lo[0] + g * (hi[0] - lo[0]), lo[1] + g * (hi[1] - lo[1])))
-        ray = np.stack([c + s * x, s - c * x, -y], 1)       # world directions, unit camera depth
+        ray = np.stack([x, y, np.ones_like(x)], 1) @ Rc.T  # world directions, unit camera depth
         t_board = ((o - p) @ n) / (ray @ n)                 # ... meet the board's plane here
         keep = (owner != board_name) & (np.linalg.norm(cs - p, axis=1) - np.linalg.norm(hss, axis=1)
                                         < np.linalg.norm(ray * t_board[:, None], axis=1).max())
@@ -1124,20 +1144,24 @@ class RaceVecEnv:
         hit = (near <= far) & (far > 0.0) & (near < t_board)
         return float(hit.any(0).mean())
 
-    def _noisy_estimate(self, w, r, p, yaw, pm=None, ym=None):
+    def _noisy_estimate(self, w, r, p, yaw, pm=None, ym=None, cam_R=None):
         """images="noise": if the racer would look and the finder would see the opening
         (_finder_sees), measure it with noise (LayoutNoise) and hand that to the racer's own
         locate(), which accepts or rejects it and folds it in. Returns the new centre, or
         None (not seen, or rejected), as locate() does. p, yaw: the TRUE pose (what the
         camera sees); pm, ym: the measured one (StateNoise; default the true one), which the
         racer decides by and which places the measurement, as a real detection is placed
-        from the camera's reported pose."""
+        from the camera's reported pose. cam_R: the TRUE camera -> world rotation (tilted;
+        None: level at yaw); the measurement is placed with the racer's own estimate of the
+        tilt (policy.TiltEstimate) instead, so a wrong guess moves and tilts it, and a board
+        that then looks tilted past perception.MAX_TILT is refused, as the finder refuses it."""
         pm = p if pm is None else pm
         ym = yaw if ym is None else ym
         e = r.estimate(r.leg)
         if e.frozen or -e.along(pm) <= racer_mod.NO_DETECT_RANGE:
             return None                                     # _find_opening() would not look
-        trust = self._finder_sees(w, r.leg, p, yaw)
+        Rt = perception.cam_to_world_rot(yaw) if cam_R is None else np.asarray(cam_R, float)
+        trust = self._finder_sees(w, r.leg, p, yaw, Rt)
         if trust is None:
             return None
         tl = self.true_legs[w][r.leg]
@@ -1158,14 +1182,15 @@ class RaceVecEnv:
         in_plane *= min(1.0, r_max / max(float(np.linalg.norm(in_plane)), 1e-9))
         m_c = tl.centre + along + in_plane
         m_n = _turn(n_t, dyaw + self.noise_rng.normal(0.0, sd_yaw))
-        # seen from the true pose, placed from the measured one: the camera frame is
-        # where Vicon says, so the pose's error moves (and turns) the measurement with it
-        dy = float(ym - yaw)
-        if dy or np.any(pm != p):
-            cy, sy = math.cos(dy), math.sin(dy)
-            rel = m_c - p
-            m_c = pm + np.array([cy * rel[0] - sy * rel[1], sy * rel[0] + cy * rel[1], rel[2]])
-            m_n = _turn(m_n, dy)
+        # seen from the true camera, placed from the one the racer believes in: Vicon's
+        # position and yaw, and its own guess of the roll and pitch. The error between the
+        # two moves (and turns) the measurement with it
+        M = r.tilt.camera_R(float(ym)) @ Rt.T
+        m_c = pm + M @ (m_c - p)
+        m_n = M @ m_n
+        if abs(float(m_n[2])) > perception.MAX_TILT:
+            return None                                     # the board looks tilted: no detection
+        m_n = np.array([m_n[0], m_n[1], 0.0]) / max(math.hypot(m_n[0], m_n[1]), 1e-9)
         det = {"centre": m_c, "centroid": m_c, "normal": m_n, "trust": trust, "range_m": dist,
                # the image's horizontal and vertical on the (upright) board
                "axes": (np.array([m_n[1], -m_n[0], 0.0]), np.array([0.0, 0.0, -1.0]))}
@@ -1195,6 +1220,9 @@ class RaceVecEnv:
         # 1. the command Wrapper.py would send for this action, from each drone's own pose
         # (as Vicon reports it: the runtime turns the body command by the measured yaw)
         cmds = [self.commanders[w].command(a[w], ym0[w]) for w in range(self.n)]
+        for w, c in enumerate(cmds):                     # TiltEstimate: what was sent
+            cy, sy = math.cos(ym0[w]), math.sin(ym0[w])
+            self.racers[w].tilt.command((cy * c.vx - sy * c.vy, sy * c.vx + cy * c.vy))
         a_prev = self.history.last.copy()          # the last action sent (zeros: none yet)
         first = self.t == 0.0                            # an episode's first frame: no smooth charge
         self.last_cmd = hover_array(cmds)

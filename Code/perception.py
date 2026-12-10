@@ -33,7 +33,9 @@ never saw.
 
 Conventions (the starter's): camera frame x right, y down, z forward; world
 z up; pixel (i, j) covers [i, i + 1) x [j, j + 1), so its centre is
-(i + 0.5, j + 0.5); depth is metres along the camera axis; the camera is level
+(i + 0.5, j + 0.5); depth is metres along the camera axis. find() takes the
+camera's full pose (cam_R, cam_pos): the racer passes its estimate of the
+drone's roll and pitch (policy.TiltEstimate). Without it the camera is level
 (yaw only), as in the starter's camera_to_world().
 """
 import math

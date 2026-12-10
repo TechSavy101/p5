@@ -353,12 +353,14 @@ class SplatWorlds:
         if self._loaded == w:
             self._loaded = None
 
-    def render(self, w: int, position_m, yaw: float) -> Tuple[np.ndarray, np.ndarray]:
-        """World w's camera image at a level pose: (rgb (H, W, 3) in [0, 1], depth (H, W) m)."""
+    def render(self, w: int, position_m, yaw: float, rpy=None) -> Tuple[np.ndarray, np.ndarray]:
+        """World w's camera image: (rgb (H, W, 3) in [0, 1], depth (H, W) m), at a level pose,
+        or at the body attitude rpy (roll, pitch, yaw; R = Rz Ry Rx) when given."""
         if self._loaded != w:
             self.r.set_groups(self.groups[w])
             self._loaded = w
-        o = self.r.render(np.asarray(position_m, float), (0.0, 0.0, float(yaw)))
+        body = (0.0, 0.0, float(yaw)) if rpy is None else tuple(float(x) for x in rpy)
+        o = self.r.render(np.asarray(position_m, float), body)
         return (np.asarray(o.rgb, np.float32), np.asarray(o.depth_m, np.float32))
 
     def describe(self) -> str:
