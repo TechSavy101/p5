@@ -1023,6 +1023,11 @@ def body_to_world(v_body, yaw_rad):
     return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]])
 
 
+FACE_TOL_DEG = 5.0          # RLRacer's take-off turn: done once the heading is this close ...
+FACE_TIMEOUT_S = 4.0        # ... or after this long, whatever the heading
+FACE_GAIN = 2.0             # yaw rate per rad of heading error, 1/s (capped at MAX_YAW_RATE)
+
+
 class RLRacer(FinalRacer):
     """FinalRacer's perception, train_racer.py's PPO network for the motion.
 
@@ -1048,6 +1053,11 @@ class RLRacer(FinalRacer):
     goes back and flies it again. train_racer.py --eval flies the same code.
     The network sees the measured velocity (state.velocity_ms: the change in
     position over the last frame), as it did in training.
+    Before the network flies, the take-off turn (face_command): holding the start
+    position, the drone yaws to face LOOK_BEYOND_M past the first window, as every
+    training episode starts (+- START_YAW_JITTER_DEG). On the course the first
+    window is 27 deg off the start heading, at the edge of the view: turned to it,
+    the camera sees its whole opening, and perception has it before the run starts.
     """
 
     name = "p5_rl_racer"
@@ -1074,6 +1084,9 @@ class RLRacer(FinalRacer):
         if hasattr(self, "history"):        # FinalRacer.__init__ calls reset() before it exists
             self.history.reset()
             self.t_seen = None
+        self.facing = True                  # the take-off turn is still to do
+        self.face_t0 = None                 # ... started at this time, holding this position
+        self.face_hold = None
 
     def act(self, obs, state) -> Action:
         if self.K is None:
@@ -1105,9 +1118,11 @@ class RLRacer(FinalRacer):
             seen = self.locate(det, obs.depth_m, state) is not None
         self.finder.camera_pose = None
 
-        # 3. the scripted end of the race (fenced already), or the network and
-        # 4. the fence
-        out = self.last_leg_command(state)
+        # 3. the take-off turn, the scripted end of the race (fenced already), or
+        # the network and 4. the fence
+        out = self.face_command(state, p, yaw, t)
+        if out is None:
+            out = self.last_leg_command(state)
         if out is not None:
             v_world, yaw_rate = out
             self.t_prev = t
@@ -1136,6 +1151,32 @@ class RLRacer(FinalRacer):
                          mode=self.mode)
         return Action("velocity", "body_flu", world_to_body(v_world, yaw),
                       yaw_rate_rad_s=float(yaw_rate))
+
+
+    def face_command(self, state, p, yaw, t):
+        """The take-off turn: (world velocity, yaw rate) holding the start position and
+        yawing to face LOOK_BEYOND_M past the first window's estimate, or None once
+        done (heading within FACE_TOL_DEG, FACE_TIMEOUT_S over, or past the first leg).
+        The estimate is the map until perception has the window, then the detections."""
+        if not self.facing:
+            return None
+        if self.leg != 0 or self.next_leg is None:
+            self.facing = False
+            return None
+        if self.face_t0 is None:
+            self.face_t0, self.face_hold = t, p.copy()
+        e = self.estimate(self.leg)
+        look = e.c + self.ro.LOOK_BEYOND_M * e.n - p
+        if math.hypot(look[0], look[1]) < 0.2:
+            look = e.n
+        err = wrap_pi(math.atan2(look[1], look[0]) - yaw)
+        if abs(err) <= math.radians(FACE_TOL_DEG) or t - self.face_t0 >= FACE_TIMEOUT_S:
+            self.facing = False
+            self.log(state, "take-off turn done: %.0f deg off, %.1f s, %s detections of %s"
+                     % (math.degrees(err), t - self.face_t0, e.hits, self.next_leg.name))
+            return None
+        yaw_rate = float(np.clip(FACE_GAIN * err, -self.ro.MAX_YAW_RATE, self.ro.MAX_YAW_RATE))
+        return self.fence(self.velocity_to(self.face_hold, state), state), yaw_rate
 
 
 class HoverHere(Policy):

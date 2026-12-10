@@ -289,7 +289,7 @@ START_TRIES = 50                # samples before falling back on the layout's st
 # racer crashes most: the unknown window, its run back (the turnaround), and the first
 # gate back after it
 FOCUS_LEG_NAMES = ("window", "window_back", "gate_3_back")
-LOOK_BEYOND_M = 1.0             # face a point this far past the next window (flyby's rule)
+LOOK_BEYOND_M = race_obs.LOOK_BEYOND_M   # face a point this far past the next window (flyby's rule)
 LOOK_EDGE_COST = 0.6            # look: the sideways cost with the opening at the image's side edge; the
                                 # rest is spread over the turn from there to straight behind
 DRONE_RADIUS_M = 0.086          # the drone's collision sphere (crazyflow_env)
