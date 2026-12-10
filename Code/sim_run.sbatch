@@ -28,10 +28,14 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # closer to the next opening) or running out of time pays the crash penalty.
 # Flying through an outbound board on the map alone (no detection folded into its estimate)
 # costs --blind_penalty: less than a crash or a stall, so a blind pass still beats giving up.
+# It also forfeits that gate's bonus (--blind_forfeit): later gates pay up to 200, more than
+# the penalty, so without it a blind pass paid better than looking. And every frame within
+# 1.5 m of the next board without a detection of it costs up to 5 (--unseen_penalty), however
+# close or oblique: the look penalty is silent there, where the drone ends up flying blind.
 # The pose the policy is told carries Vicon-like noise (StateNoise, on by default:
 # --state-noise-pos/-drift/-yaw/-yaw-drift, all 0 to turn it off).
 # Arguments given to sbatch ("$@") come last and override any of these.
-REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty -2.0 --crash_clearance 0.06 --align_weight 0 --look_penalty -10 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_penalty -300 --slow_penalty -.75 --timeout_as_failure --blind_penalty -100"
+REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty -2.0 --crash_clearance 0.06 --align_weight 0 --look_penalty -10 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_penalty -300 --slow_penalty -.75 --timeout_as_failure --blind_penalty -100 --blind_forfeit --unseen_penalty -5 --unseen_range 1.5"
 STARTS=""
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).

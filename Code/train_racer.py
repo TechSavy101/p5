@@ -505,13 +505,16 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
     # where episodes end: of the last 200, the share whose last gate passed (on the whole
     # course, random starts included) is g; a complete run counts every gate (N_LEGS)
     end_gates = list(range(N_LEGS + 1))
+    # the outbound boards (legs a blind pass is counted on, rl_race_env._blind); the same on every layout
+    boards = [g for g, l in enumerate(env.true_legs[0]) if not l.back and l.kind != "finish"]
     log_path = os.path.join(run_dir, "progress.csv")
     header = (["update", "steps", "fps", "episodes", "return", "points", "complete_pct",
                "crash_pct", "stall_pct", "finish_time_s", "gates_mean", "gates_max", "pg", "vf", "kl", "clipfrac", "std"]
               + ["r_%s" % k for k in REWARD_TERMS]
               + ["end_g%d" % g for g in end_gates]                  # % of episodes ending at gate g
               + ["crash_g%d" % g for g in end_gates[:-1]]           # ... by a crash there
-              + ["stall_g%d" % g for g in end_gates[:-1]])          # ... by a stall there
+              + ["stall_g%d" % g for g in end_gates[:-1]]           # ... by a stall there
+              + ["blind_%s" % env.true_legs[0][g].name for g in boards])   # % of its passes flown blind
     new_log = not os.path.exists(log_path) or not resume
     if not new_log:
         with open(log_path, newline="") as fh0:
@@ -564,7 +567,8 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                                    bool(info["complete"][w]), bool(info["crashed"][w]),
                                    int(info["gates"][w] - info["start_gate"][w]),
                                    info["reward_terms"][w].copy(), bool(info["stalled"][w]),
-                                   int(info["gates"][w]), bool(info["ideal"][w])))
+                                   int(info["gates"][w]), bool(info["ideal"][w]),
+                                   info["blind_gates"][w].copy()))
                     if cur:
                         cur.ended(w, info["start_gate"][w] == 0, bool(info["complete"][w]))
                     ep_ret[w] = 0.0
@@ -596,6 +600,13 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             ends = [round(100.0 * float(np.sum(end_g == g)) / n_rec, 1) for g in end_gates]
             ends += [round(100.0 * float(np.sum((end_g == g) & crash.astype(bool))) / n_rec, 1) for g in end_gates[:-1]]
             ends += [round(100.0 * float(np.sum((end_g == g) & stall.astype(bool))) / n_rec, 1) for g in end_gates[:-1]]
+            # each outbound board: the share of its passes (by the episodes that flew past it) flown blind
+            blind_pct, blind_n = [], []
+            for g in boards:
+                flew = [e[10][g] for e in recent if e[8] - e[5] <= g < e[8]]
+                blind_n.append(len(flew))
+                blind_pct.append(round(100.0 * float(np.mean(flew)), 1) if flew else "")
+            ends += blind_pct
             std = float(np.exp(np.asarray(agent.params["params"]["log_std"])).mean())
             row = [update, done_steps, round(fps, 1), n_ep, round(R.mean(), 2), round(P.mean(), 2),
                    round(100 * comp.mean(), 1), round(100 * crash.mean(), 1),
@@ -612,6 +623,10 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                 print("          complete on " + ", ".join(
                     "%s %.0f%% of %d" % (name, 100 * comp[k].mean(), k.sum())
                     for name, k in (("Wrapper's drone", on), ("random drones", ~on)) if k.any()))
+            if any(blind_n):
+                print("          flown blind: " + ", ".join(
+                    "%s %s of %d" % (env.true_legs[0][g].name, "%.0f%%" % p if p != "" else "-", n)
+                    for g, p, n in zip(boards, blind_pct, blind_n)))
             if cfg.random_start and cfg.random_start_decay_steps > 0:
                 print("          random starts now %.1f%%" % (100 * env.random_start_prob))
             if cur:
@@ -775,6 +790,7 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     ideal, delay, spikes = env.plant.ideal.copy(), env.plant.delay.copy(), env.plant.spike_p.copy()
     over = np.zeros(worlds, bool)
     result = [None] * worlds
+    blind_legs = [[] for _ in range(worlds)]           # the boards each world flew through blind
     frames = []
     rec = None
     if perception_dir:
@@ -806,6 +822,7 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
             result[w] = (info["points"][w], info["time_s"][w], bool(info["complete"][w]),
                          bool(info["crashed"][w]), int(info["gates"][w]),
                          int(info["n_detections"][w]), int(info["n_accepted"][w]))
+            blind_legs[w] = [l.name for g, l in enumerate(env.true_legs[w]) if info["blind_gates"][w][g]]
             if (watch or video) and w == view_world:
                 _, t_end, comp, crash, g, n_det, n_acc = result[w]
                 end_text = overlay(t_end, g, "FINISHED" if comp else "CRASHED" if crash else "TIMED OUT",
@@ -854,6 +871,8 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     for w, (pts, t, comp, crash, g, n_det, n_acc) in enumerate(result):
         print("  world %2d: %3d / 100 points, %2d / 9 legs, %5.1f s, %3d detections (%d accepted)  %s"
               % (w, pts, g, t, n_det, n_acc, "%-8s  %s" % ("COMPLETE" if comp else ("CRASH" if crash else "timeout"), drones[w])))
+        if blind_legs[w]:
+            print("            flown blind: %s" % ", ".join(blind_legs[w]))
     P = np.array([x[0] for x in result])
     C = np.array([x[2] for x in result])
     T = np.array([x[1] for x in result if x[2]])
@@ -1065,6 +1084,13 @@ def main(argv=None):
     ap.add_argument("--blind_penalty", type=float, default=RewardConfig.blind_penalty,
                     help="Paid on passing an outbound board no detection was folded into (flown on the "
                          "map alone); never on the run back (<= 0; 0: off).")
+    ap.add_argument("--blind_forfeit", action="store_true",
+                    help="A blind pass (see --blind_penalty) also earns no gate bonus.")
+    ap.add_argument("--unseen_penalty", type=float, default=RewardConfig.unseen_penalty,
+                    help="Per frame at the next outbound board's opening while no detection has been "
+                         "folded into its estimate, falling to 0 at --unseen_range (<= 0; 0: off).")
+    ap.add_argument("--unseen_range", type=float, default=RewardConfig.unseen_range_m,
+                    help="Distance from the opening (m) within which --unseen_penalty applies.")
     ap.add_argument("--require_finish_line", action="store_true",
                     help="the course is complete only across the finish line (the 9th gate), "
                          "not past the last board (gate_1_back), the default")
@@ -1144,7 +1170,9 @@ def main(argv=None):
                                      timeout_as_failure=a.timeout_as_failure,
                                      finish_at_last_board=not a.require_finish_line,
                                      info_weight=a.info_weight, info_yaw_m_per_rad=a.info_yaw_m_per_rad,
-                                     blind_penalty=a.blind_penalty), run_dir, resume=a.resume)
+                                     blind_penalty=a.blind_penalty, blind_forfeit=a.blind_forfeit,
+                                     unseen_penalty=a.unseen_penalty, unseen_range_m=a.unseen_range),
+          run_dir, resume=a.resume)
     return 0
 
 

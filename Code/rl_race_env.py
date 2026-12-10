@@ -209,7 +209,14 @@ train_racer.py logs per finished episode.
                 unknown window) whose estimate no detection was folded into: flown on
                 the map alone (a lone detection still waiting for a second to agree
                 with it does not count, locate()). Never on the run back, whose legs
-                start from the outbound measurement, nor at the finish.
+                start from the outbound measurement, nor at the finish. With
+                blind_forfeit such a pass also earns no gate bonus, so a blind pass
+                never pays more than looking would. info["blind_gates"] lists them.
+    unseen      every frame the next leg would be flown blind (as above) and the drone is
+                before its plane within unseen_range_m of the TRUE opening:
+                unseen_penalty x (1 - distance / unseen_range_m). Unlike look, it is
+                charged however close or oblique the drone is, so drifting up to a board
+                unseen costs early: slowing, backing off or turning to look stops it.
     time        finishing pays max(finish_bonus_min, finish_bonus x (1 - t / max_time_s)), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
@@ -264,7 +271,7 @@ REF_DIM = 1 + 3 + 3 * len(REF_AHEAD_M) + 2
 PRIV_DIM = 3 + 6 + REF_DIM + DYN_DIM
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "look", "info", "close_call", "slow", "smooth",
-                "step", "crash", "finish", "stall", "timeout", "blind")
+                "step", "crash", "finish", "stall", "timeout", "blind", "unseen")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
 # on the way out; behind the unknown window (its run back) and before the finish the
@@ -488,6 +495,10 @@ class RewardConfig:
     info_weight: float = 0.0        # per metre the estimate of the leg flown to gets closer to the truth
     info_yaw_m_per_rad: float = 0.5  # ... its facing error counted as this many metres per radian
     blind_penalty: float = 0.0      # passing an outbound board no detection was folded into (flown on the map)
+    blind_forfeit: bool = False     # ... and such a pass earns no gate bonus
+    unseen_penalty: float = 0.0     # per frame at the next outbound board's opening while no detection
+                                    # has been folded into its estimate; 0 at unseen_range_m from it
+    unseen_range_m: float = 1.5
     finish_at_last_board: bool = True  # the course is complete past its last board (gate_1_back),
                                        # not the finish line: the finish gate is left out of the
                                        # course and its stage's points are paid at the last board
@@ -595,6 +606,7 @@ class RaceVecEnv:
         self.start_pts = np.zeros(self.n)           # ... and their points (beyond take-off's)
         # each reward term summed over the current episode, (n, len(REWARD_TERMS))
         self.ep_terms = np.zeros((self.n, len(REWARD_TERMS)))
+        self.ep_blind = np.zeros((self.n, N_LEGS), bool)   # legs passed blind this episode (_blind)
         self.splat = None
         if images == "splat":
             from splat_worlds import SplatWorlds
@@ -808,6 +820,7 @@ class RaceVecEnv:
             self.racers[w].leg = k
             self.start_gate[w] = k
             self.ep_terms[w] = 0.0
+            self.ep_blind[w] = False
             self.t[w] = 0.0
             self.pts[w] = score(spec, k)[0]
             self.start_pts[w] = self.pts[w] - score(spec, 0)[0]
@@ -944,6 +957,22 @@ class RaceVecEnv:
             return False
         e = self.racers[w].est.get(k)
         return e is None or e.detections == 0
+
+    def _unseen(self, p) -> np.ndarray:
+        """(n,) how near each drone is to the next leg's TRUE opening while that leg would be
+        flown blind (_blind: an outbound board no detection was folded into yet), before its
+        plane: 1 at the opening, falling to 0 at unseen_range_m. 0 otherwise."""
+        out = np.zeros(self.n)
+        rng = max(self.rcfg.unseen_range_m, 1e-6)
+        for w in range(self.n):
+            k = self.racers[w].leg
+            if k >= len(self.true_legs[w]) or not self._blind(w, k):
+                continue
+            tl = self.true_legs[w][k]
+            if tl.along(p[w]) >= 0.0:
+                continue                                    # through its plane already
+            out[w] = max(0.0, 1.0 - float(np.linalg.norm(p[w] - tl.centre)) / rng)
+        return out
 
     def _estimate_error(self, w, k) -> float:
         """World w's racer: how far its estimate of leg k is from the TRUE opening (m):
@@ -1204,9 +1233,12 @@ class RaceVecEnv:
             for ev in course.update(p0[w], p[w]):
                 if ev.kind == PASSED:
                     k = ev.index + 1 if rc.gate_bonus_ramp else 1   # the course's k-th window
-                    T["gate"][w] += rc.gate_bonus * k               # 0 turns the bonus off
-                    if rc.blind_penalty and self._blind(w, ev.index):
+                    blind = self._blind(w, ev.index)
+                    if blind:
+                        self.ep_blind[w, ev.index] = True
                         T["blind"][w] += rc.blind_penalty
+                    if not (blind and rc.blind_forfeit):            # a blind pass may forfeit the bonus
+                        T["gate"][w] += rc.gate_bonus * k           # 0 turns the bonus off
                 elif ev.kind == MISSED:
                     T["miss"][w] += rc.miss_penalty
             pts = score(self.specs[w], self._passed(w))[0]
@@ -1271,6 +1303,8 @@ class RaceVecEnv:
         if rc.info_weight:
             err1 = np.array([self._estimate_error(w, k_info[w]) if live[w] else 0.0 for w in range(self.n)])
             T["info"] = rc.info_weight * (err0 - err1)
+        if rc.unseen_penalty:                           # near the next board without having seen it
+            T["unseen"] = np.where(live, rc.unseen_penalty * self._unseen(p), 0.0)
         # facing along the next window's ESTIMATED normal (after this frame's perception)
         T["align"] = np.where(terminated, 0.0, rc.align_weight * self._alignment(yaw))
         if rc.look_penalty:                             # the camera off the next opening costs
@@ -1285,7 +1319,9 @@ class RaceVecEnv:
                     detected=self.seen.copy(), ideal=self.plant.ideal.copy(),
                     # the episode's detections so far (a world that ended is reset below)
                     n_detections=np.array([r.n_detections for r in self.racers]),
-                    n_accepted=np.array([r.n_accepted for r in self.racers]))
+                    n_accepted=np.array([r.n_accepted for r in self.racers]),
+                    # the legs passed blind this episode (_blind), (n, N_LEGS)
+                    blind_gates=self.ep_blind.copy())
         # each term's sum over the episode so far (read it for the worlds that ended: they
         # are reset below); summed over REWARD_TERMS it is the episode's return
         info["reward_terms"] = self.ep_terms.copy()
