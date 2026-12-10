@@ -17,6 +17,11 @@ recover from SEA-RAFT optical flow in P4. ApertureFinder.find() does:
        its holes included.
   6.   Holes = pixels inside the hull that see something well BEHIND the board
        plane, or nothing at all (4.0 m), or are very dark (P4's segment).
+  6b.  Not the space under the board: the windows stand on two poles in the
+       board's plane, so the hull reaches down them and the floor seen between
+       them looks like a hole too. A hole with no board under it (unless the
+       image frame cuts it there), with a flyable hole straight above it, or
+       whose top is far below the prior centre is dropped.
   7.   Distance transform of the holes: each pixel's distance to the nearest
        non-hole pixel. Its maximum in a hole is the centre of the hole's
        largest inscribed circle.
@@ -66,6 +71,15 @@ CROP_TOL_M = 0.02                       # ... and an axis whose centroid then mo
 
 HULL_CUT = 0.03                         # a hole meeting the hull's edge over more than this fraction of
                                         # its bounding box's perimeter was cut by the hull, not the board
+
+# The space under a board (step 6b). The real windows stand on two poles: they lie in
+# the board's plane, so the hull runs down them and the floor seen between them is a
+# "hole" under the plate, often with a bigger inscribed circle than the opening.
+BELOW_M = 0.30                          # an opening has board within this far below it (its bottom bar)
+BELOW_MIN_PX = 4                        # ... at least this many board pixels in its middle band
+UNDER_PRIOR_M = 0.36                    # a hole whose top is this far below the prior centre or more
+                                        # is under the board (racing window: opening bottom 0.235 m
+                                        # below the centre, the gap between the poles 0.455 m)
 
 
 # --------------------------------------------------------------------------- #
@@ -268,7 +282,7 @@ class ApertureFinder:
         # ---- 7-8. the biggest inscribed circle, in metres -----------------------------
         dt = imgops.distance(holes)                             # px to the nearest non-hole pixel
         f_sub = K[0, 0] / s                                     # focal length at this scale
-        best = None
+        cands = []
         for k in range(1, nh + 1):
             m = hl == k
             if m.sum() < 6:
@@ -278,8 +292,14 @@ class ApertureFinder:
             vy, ux = divmod(j, w)
             r_px = float(dk[vy, ux])
             r_m = r_px * float(t_plane[vy, ux]) / f_sub         # pixels -> metres at the board
-            if best is None or r_m > best[0]:
-                best = (r_m, vy, ux, k, r_px)
+            cands.append((r_m, vy, ux, k, r_px))
+
+        # ---- 6b. not the space under the board -----------------------------------------
+        under = self._under_board(cands, hl, board, through, ok_plane, p0, t_plane, ray_w, pn, c[2])
+        best = None
+        for cd in cands:
+            if cd[3] not in under and (best is None or cd[0] > best[0]):
+                best = cd
         if best is None:
             return None
         r_m, vy, ux, k, r_px = best
@@ -348,12 +368,81 @@ class ApertureFinder:
                          vy * s + 0.5 * s + r_px * s * np.sin(ang)], 1)
         pts_draw = np.vstack([circ, [[u_full, v_full]]])        # 16 circle points + the centre
         # intermediate masks, kept for figures / debugging (references only, no copies)
-        self.last = {"cand": cand, "board": board, "hull": hull, "holes": holes,
+        self.last = {"cand": cand, "board": board, "hull": hull, "holes": holes, "under": under,
                      "dist": dt, "chosen": mask, "step": s, "circle": (ux, vy, r_px)}
         return {"centre": centre_w, "centroid": centroid_w, "normal": pn, "radius_m": r_m, "range_m": float(t),
                 "touches_edge": touches, "clip": clip, "trust": trust, "axes": axes,
                 "n_holes": int(nh), "inliers": int(best_cnt),
                 "mask": mask_full, "corners": pts_draw}
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _under_board(cands, hl, board, through, ok_plane, p0, t_plane, ray_w, pn, prior_z):
+        """Labels of the holes that are the space under the board, not an opening.
+
+        The windows stand on poles in the board's own plane, so the board's hull
+        reaches down them, and the floor seen between them (behind the plane)
+        looks like a hole under the plate. Every pixel is put on the board plane
+        (along-board coordinate b, height z) and a hole is rejected when
+          * open below: no board under the middle of its bottom within BELOW_M
+            (an opening has the plate's bottom bar there), unless the image frame
+            cuts it off at the bottom, where the bar may just be out of view.
+            The cut is judged on everything seen through the board connected to
+            the hole: a board corner out of the image cuts the hole with the
+            hull's edge (see step 8), and what is seen through it then runs on to
+            the frame; between the poles it ends where the floor meets the plane;
+          * another flyable hole sits straight above it (the opening, with the
+            bar between them);
+          * its top is UNDER_PRIOR_M or more below the prior centre: what is left
+            when the image frame cuts the gap off at the bottom and the opening
+            above is out of view.
+        """
+        if not cands:
+            return set()
+        Xp = p0 + np.where(ok_plane, t_plane, 0.0)[..., None] * ray_w   # each pixel's ray on the plane
+        side = np.cross([0.0, 0.0, 1.0], pn)
+        side /= max(np.linalg.norm(side), 1e-9)                         # along the board, horizontal
+        bq, zq = Xp @ side, Xp[..., 2]
+        h, w = hl.shape
+        edge = np.zeros((h, w), bool)
+        edge[0] = edge[-1] = True
+        edge[:, 0] = edge[:, -1] = True
+        info = {}
+        for r_m, _, _, k, _ in cands:
+            m = (hl == k) & ok_plane
+            if m.sum() < 6:
+                continue
+            bm, zm = bq[m], zq[m]
+            b_lo, b_hi = np.quantile(bm, [0.25, 0.75])
+            info[k] = (r_m, b_lo, b_hi, float(zm.min()), float(zm.max()), bm, zm, m)
+        under = set()
+        tl = None
+        for k, (r_m, b_lo, b_hi, z_bot, z_top, bm, zm, m) in info.items():
+            if z_top < prior_z - UNDER_PRIOR_M:
+                under.add(k)
+                continue
+            band = ok_plane & (bq >= b_lo) & (bq <= b_hi)
+            below = int((board & band & (zq < z_bot + 0.02) & (zq > z_bot - BELOW_M)).sum())
+            if below < BELOW_MIN_PX:
+                if tl is None:
+                    _, tl = imgops.label(imgops.open_mask(through, 1))
+                ids = np.bincount(tl[m], minlength=2)
+                ids[0] = 0
+                mx = m | (tl == int(np.argmax(ids))) if ids.any() else m
+                mx &= ok_plane
+                zx = zq[mx]
+                low = zx <= zx.min() + 0.2 * (zx.max() - zx.min()) + 0.02   # its bottom part
+                if not edge[mx][low].any():
+                    under.add(k)
+                    continue
+            for j, (r_j, _, _, _, _, bm_j, zm_j, _) in info.items():
+                if j == k or r_j < MIN_RADIUS_M:
+                    continue
+                over = (bm_j >= b_lo) & (bm_j <= b_hi)
+                if over.sum() >= 3 and zm_j[over].min() > z_top - 0.02:
+                    under.add(k)                                    # the opening is above it
+                    break
+        return under
 
     # ------------------------------------------------------------------ #
     @staticmethod
