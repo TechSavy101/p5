@@ -1063,6 +1063,8 @@ class RaceVecEnv:
         window's) is projected, cut to the image, and put to the finder's own tests:
           * what is left must hold a circle of MIN_RADIUS_M (this also refuses a board
             seen too obliquely);
+          * cut along one axis, at least SEEN_FRAC of the hole's extent along it must
+            be in view; cut along both (a corner), no detection;
           * an axis the frame cuts is not trusted; the other one only if the rest is a
             rectangle whose centroid the cut does not move. The unknown window's hole
             is irregular, so any cut refuses it;
@@ -1109,6 +1111,14 @@ class RaceVecEnv:
             if all(cut) or board.holes or area / (size[0] * size[1]) < perception.RECT_FILL:
                 return None
             ax = 0 if cut[0] else 1                         # the cut axis; the other may be trusted
+            # perception._seen_frac: the share of the hole's extent along the cut axis left
+            # in view, measured on the board (board frame: y along it, z up)
+            ray = np.column_stack([img, np.ones(len(img))]) @ Rc.T
+            t = ((o - p) @ R[:, 0]) / (ray @ R[:, 0])
+            yz = ((p + t[:, None] * ray - o) @ R)[:, 1:]
+            full = (y1 - y0, z1 - z0)[ax]
+            if np.ptp(yz[:, ax]) / full < perception.SEEN_FRAC:
+                return None
             rest = img                                      # crop a little more on the cut sides
             for sign in (1, -1):
                 if sides[ax, sign]:

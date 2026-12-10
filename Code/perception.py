@@ -29,6 +29,9 @@ recover from SEA-RAFT optical flow in P4. ApertureFinder.find() does:
        the square opening of a racing window, the big hole of the unknown
        window (P4's furthest: the gap the drone fits). Under MIN_RADIUS_M:
        nothing to fly through.
+  8b.  Enough of the hole in view: one the image frame cuts must still show
+       SEEN_FRAC of its square (a strip of the opening gives a poor plane and
+       depth), and one cut along both axes (a corner) is no detection.
   9.   The circle centre's pixel ray meets the board plane at the opening's
        centre in the world; the plane's normal is the direction to fly through.
 
@@ -64,6 +67,11 @@ CLIP_MAX = 0.03                         # a hole edge cut by the image frame ove
 RECT_FILL = 0.88                        # a cut hole filling at least this much of its bounding box
                                         # is a rectangle (racing opening: >= 0.92 cut, in the sim; the
                                         # unknown window's hole: <= 0.84): only then is the uncut axis kept
+SEEN_FRAC = 0.65                        # a hole the frame cuts along one axis must show at least this
+                                        # much of its square: visible extent along the cut axis over the
+                                        # extent along the uncut one (metres on the board). Both axes cut
+                                        # (a corner of the opening): no detection. The unknown window,
+                                        # irregular and wider than tall, is refused whenever it is cut anyway
 CROP_FRAC = 0.15                        # clip test: crop this much more of the hole on the cut side
 CROP_TOL_M = 0.02                       # ... and an axis whose centroid then moves more than this
                                         # (at the board) is not trusted either
@@ -158,7 +166,9 @@ class ApertureFinder:
         centre and hole centroid), "normal" (unit, along the flight),
         "radius_m" (inscribed circle), "range_m" (camera depth of the centre),
         "clip" (fraction of the hole's top, bottom, left, right edges cut by the
-        image frame), "touches_edge", "n_holes", "inliers", and for the FPV
+        image frame), "seen" (how much of the hole is in view, see
+        _seen_frac; under SEEN_FRAC there is no detection), "touches_edge",
+        "n_holes", "inliers", and for the FPV
         video "mask" (H, W) and "corners" (the circle as pixel points).
         """
         # ---- 1-2. depth -> world points ------------------------------------------
@@ -356,6 +366,9 @@ class ApertureFinder:
         bw, bh = float(xs.max() - xs.min() + 1), float(ys.max() - ys.min() + 1)
         clip = (mask[0].sum() / bw, mask[-1].sum() / bw,        # top, bottom
                 mask[:, 0].sum() / bh, mask[:, -1].sum() / bh)  # left, right
+        seen = self._seen_frac(mask, clip, ok_plane, p0, t_plane, ray_w, pn)
+        if seen < SEEN_FRAC:
+            return None                                         # a strip or a corner of the opening
         trust, axes = self._clip_trust(mask, clip, ys, xs, cy, cx, float(t_plane[vy, ux]) / f_sub,
                                        p0, R, K, s, pn, pd, centroid_w)
 
@@ -371,7 +384,7 @@ class ApertureFinder:
         self.last = {"cand": cand, "board": board, "hull": hull, "holes": holes, "under": under,
                      "dist": dt, "chosen": mask, "step": s, "circle": (ux, vy, r_px)}
         return {"centre": centre_w, "centroid": centroid_w, "normal": pn, "radius_m": r_m, "range_m": float(t),
-                "touches_edge": touches, "clip": clip, "trust": trust, "axes": axes,
+                "touches_edge": touches, "clip": clip, "trust": trust, "axes": axes, "seen": seen,
                 "n_holes": int(nh), "inliers": int(best_cnt),
                 "mask": mask_full, "corners": pts_draw}
 
@@ -443,6 +456,29 @@ class ApertureFinder:
                     under.add(k)                                    # the opening is above it
                     break
         return under
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _seen_frac(mask, clip, ok_plane, p0, t_plane, ray_w, pn):
+        """How much of a hole the image frame leaves in view, as a fraction of a
+        square: 1 when no side is cut (by more than CLIP_MAX), 0 when both image
+        axes are (only a corner of the opening is in view), otherwise the hole's
+        extent along the cut axis over its extent along the uncut one, in metres
+        on the board plane (horizontal along the board, and height): a racing
+        opening is square, so this is the share of its width (or height) seen."""
+        top, bottom, left, right = (c > CLIP_MAX for c in clip)
+        cut_u, cut_v = left or right, top or bottom
+        if not (cut_u or cut_v):
+            return 1.0
+        if cut_u and cut_v:
+            return 0.0
+        m = mask & ok_plane
+        X = p0 + t_plane[m][:, None] * ray_w[m]                 # the hole's pixels on the plane
+        side = np.cross([0.0, 0.0, 1.0], pn)
+        side /= max(np.linalg.norm(side), 1e-9)
+        ext_b, ext_z = float(np.ptp(X @ side)), float(np.ptp(X[:, 2]))
+        cut_ext, other = (ext_b, ext_z) if cut_u else (ext_z, ext_b)
+        return min(1.0, cut_ext / max(other, 1e-9))
 
     # ------------------------------------------------------------------ #
     @staticmethod
