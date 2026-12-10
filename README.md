@@ -18,11 +18,15 @@ official collision map, the drone's geofence), scores 100/100:
 
 | drone model | time |
 |---|---|
-| follows commands exactly (as the course's Wrapper sim does) | 13.0 s |
-| the real drone's measured response (`SYSID_RESULTS.md`: 0.15 s lag + 0.2 s delay), camera tilting with the drone as in the lab | 20.5 s |
-| same, every window moved in the map by up to 0.4 m and 25° | 20.9 s |
-| same, flown with the wrong `--yaw-sign` (the policy finds and flips it) | 21.5 s |
-| same, `P5_SPEED_SCALE=0.8` / `0.6` | 21.7 s / 23.1 s |
+| the real drone (lab, `crazyfly_g3`, before the predictor) | 18.3 s |
+| the real drone's measured response (`SYSID_RESULTS.md`), camera tilting with the drone as in the lab | 11.1 s |
+| same, every window moved in the map by up to 0.4 m and 25° | 11.3 s |
+| same, flown with the wrong `--yaw-sign` (the policy finds and flips it) | 10.9 s |
+| follows commands exactly (as the course's Wrapper sim does) | 10.7 s |
+| same, windows moved / a 0.25 s velocity lag | 10.5 s / 10.3 s |
+
+At 1.5 m/s (the runtime's cap) the 13 m course takes 9–10 s at the least, so
+what is left is in the turns: the place for RL.
 
 On the real drone, start with `P5_SPEED_SCALE=0.6` and step up.
 
@@ -200,7 +204,9 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   are used. The map is replaced only when two detections agree (centres
   within 0.08 m + 0.04 m per metre of range, normals within 10°), by their
   average. After that, a running average with weight max(0.25, 1/(n+1)).
-  Locked after 2 detections, frozen 0.30 m before the opening.
+  Once there are 3 whole-hole (unclipped) detections, the estimate is their
+  median (the last 12): the unknown window's inscribed circle jumps about as
+  the view changes, and a running average followed the jumps. Locked after 2 detections, frozen 0.30 m before the opening.
 
 ### Motion (`policy.py`: `follow_leg()`, `trajectory.py`)
 
@@ -219,6 +225,15 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
   be made), never above the runtime's 1.5 m/s envelope (commands are capped
   at 1.45 m/s). An S-curve profile: the acceleration chases the speed error, is
   capped at 3 m/s², and may itself change by at most 20 m/s³ (jerk limit).
+* **Delay predictor.** The real drone follows a velocity command 0.2 s late
+  and then with a 0.15 s lag (0.6 s in height), and reaches 0.886 of it
+  (`SYSID_RESULTS.md`). `predict()` runs that model over the commands already
+  sent, and every motion decision (path, speed, guard, fence) is made for the
+  predicted position and velocity, not the measured one (a Smith predictor);
+  horizontal commands are divided by 0.886. `choose_model()` checks every
+  frame which model, this one or "exactly as commanded" (the Wrapper sim),
+  predicted the measured velocity better, and uses that one. Without the
+  predictor the drone overshot every zig-zag and wobbled into each window.
 * **Board guard.** Near a window, if the drone is outside the opening's tube
   (opening radius from the detections minus 0.10 m drone radius), its speed
   towards the board falls to zero 0.15 m before the board's plane; just past a
