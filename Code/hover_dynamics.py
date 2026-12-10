@@ -153,9 +153,11 @@ class DynamicsConfig:
     spike_max_s: float = 0.12       # a late command's latency: uniform from the usual one to this
     lag_xy_s: tuple = (0.0, 0.05)   # first-order lag on the commands, on top of the
     lag_z_s: tuple = (0.0, 0.05)    # hover loop's own: time constants
-    lag_yaw_s: tuple = (0.0, 0.08)
+    lag_yaw_s: tuple = (0.05, 0.25) # the real yaw (SYSID_RESULTS.md: tau 0.17-0.24 s) is slower than
+                                    # crazyflow's (0.11 s); this range puts it near the middle
     gain_xy: tuple = (0.7, 1.4)     # x kp_vxy_deg
-    gain_z: tuple = (0.6, 1.5)      # x kp_z and kp_vz
+    gain_z: tuple = (0.9, 1.8)      # x kp_z and kp_vz; the real z (tau 0.33 s, K 1.11) is faster than
+                                    # crazyflow's (0.38 s): this range puts it near the middle
     thrust: tuple = (0.85, 1.15)    # thrust the drone gives / thrust asked for (battery, mass)
     drag: tuple = (0.0, 0.03)       # N per m/s, on top of the model's
 
@@ -330,8 +332,8 @@ class HoverPlant:
         """(n, DYN_DIM): every world's true drone, about +-1. Nominal: zeros. Critic only."""
         c = self.ctrl
         return np.column_stack([self.ideal, self.delay / 0.067,
-                                self.lag[:, 0] / 0.05, self.lag[:, 2] / 0.08,
-                                self.lag[:, 3] / 0.05, np.log(c.gain_xy) / 0.35, np.log(c.gain_z) / 0.45,
+                                self.lag[:, 0] / 0.05, self.lag[:, 2] / 0.25,
+                                self.lag[:, 3] / 0.05, np.log(c.gain_xy) / 0.35, np.log(c.gain_z) / 0.6,
                                 (c.thrust_k - 1.0) / 0.15, self.drag / 0.03])
 
     def describe(self, w) -> str:
