@@ -97,21 +97,40 @@ V_CRUISE = 1.50 * SPEED                 # m/s between windows, window located
 V_GATE = 1.50 * SPEED                   # m/s from 0.8 m before a window to just past it
                                         # (the board guard, not this cap, keeps it off the boards)
 V_UNLOCKED = 0.80 * SPEED               # m/s while the next window has not been seen yet
-A_MAX = 3.0 * max(SPEED, 0.5)           # m/s^2, how fast the commanded velocity may change
-A_LAT = 3.0 * max(SPEED, 0.5)           # m/s^2, sideways acceleration allowed in bends
-J_MAX = 20.0                            # m/s^3 jerk limit: S-curve speed profile (None: trapezoid)
+A_MAX = 5.522 * max(SPEED, 0.5)           # tuned. m/s^2, how fast the commanded velocity may change
+A_LAT = 5.686 * max(SPEED, 0.5)           # tuned. m/s^2, sideways acceleration allowed in bends
+J_MAX = 31.674                            # tuned. m/s^3 jerk limit: S-curve speed profile (None: trapezoid)
 VZ_MAX = 0.50                           # m/s vertical
 # the runtime's envelope (splat_hitl Limits): 1.5 m/s horizontal, 0.6 m/s vertical,
 # 90 deg/s yaw, altitude 0.10-1.80 m. FinalRacer's commands stay just inside it.
-V_CMD_MAX = 1.45                        # m/s, horizontal speed of any FinalRacer command
-K_LAT = 1.2                             # 1/s, pull onto the window's axis on the run-in
-LAT_OK = 0.04                           # m off the axis: full speed through the window
-LAT_LEAD_S = np.array([0.35, 0.35, 0.55])   # s: the cross-track pull uses where the drone will be
-                                        # this much later at its measured velocity (x, y, z): the real
-                                        # drone answers a command 0.35 s (xy) / 0.6 s (z) late
-                                        # (SYSID_RESULTS.md), and pulling on the error now overshoots
-LAT_SLOW = 0.20                         # m: speed falls to 35% this far beyond LAT_OK
-CORR_MAX = 0.30                         # m/s, cap on that pull
+# The numbers marked "tuned" were found by a random search over ~600 races in a
+# simulator with the drone's measured response, then checked over 40 more (response
+# gain 0.8-1.0, delay 2-4 frames, windows moved, and the exact-following Wrapper sim)
+# and in renders with the camera tilting as in the lab.
+V_CMD_MAX = 1.49                        # m/s, horizontal speed of any FinalRacer command
+# the drone's measured velocity response (SYSID_RESULTS.md): each axis follows our
+# command K x u after a delay of D frames, with a first-order lag TAU. predict()
+# runs this model over the commands already sent, so every motion decision is
+# made for where the drone will be when the new command starts to act (a Smith
+# predictor), instead of where it was; on the real drone that is 0.35 s (xy) and
+# 0.6 s (z) ahead, about half a metre at full speed.
+# Which model, the real drone's or "follows the command exactly" (the course's
+# Wrapper sim), is picked online: whichever predicted the measured velocity
+# better over the last second or so (choose_model()).
+PREDICT = True
+MODEL_K = np.array([0.886, 0.886, 1.11])
+MODEL_TAU = np.array([0.153, 0.153, 0.33])   # s
+MODEL_D = (3, 3, 4)                     # frames at 15 Hz
+PRED_EXTRA_S = np.array([0.116, 0.116, 0.233])  # tuned. s: plus this, along the predicted velocity (the lag)
+GAIN_COMP = 1.0                         # horizontal commands are divided by K^GAIN_COMP
+                                        # (the drone flies 0.886 x what it is told)
+MODEL_FORGET = 0.93                     # per frame: the model errors' memory (~1 s)
+K_LAT = 1.59                             # tuned. 1/s, pull onto the window's axis on the run-in
+LAT_OK = 0.088                           # tuned. m off the axis: full speed through the window
+LAT_LEAD_S = np.array([0.067, 0.067, 0.106])   # tuned. s: the cross-track pull uses where the (predicted)
+                                        # drone will be this much later, so it does not overshoot
+LAT_SLOW = 0.479                         # tuned. m: speed falls to 35% this far beyond LAT_OK
+CORR_MAX = 0.337                         # tuned. m/s, cap on that pull
 YAW_RATE_MAX = 1.5                      # rad/s (the runtime caps 90 deg/s = 1.57)
 YAW_ACC_MAX = 5.0                       # rad/s^2, smooths the yaw command
 # yaw-sign check (yaw_out()): if the drone turns the opposite way to our yaw-rate
@@ -132,11 +151,11 @@ TURN_EXIT_DEG = 180.0                   # leave the about-turn once slow, whatev
                                         # windows were measured on the way out)
 EARLY_YAW = True                        # once a window is committed, turn the camera to the next
 # geometry of each leg, all along the window's normal (negative = before it)
-D_PRE = {"racing": 0.55, "unknown": 0.70, "unknown_back": 0.45}   # straight run-in, m
+D_PRE = {"racing": 0.461, "unknown": 0.732, "unknown_back": 0.491}   # straight run-in, m
 D_PRE_MIN = 0.40                        # the run-in is never shorter than this
 PREV_CLEAR_M = 0.30                     # a pre-point lies this far past the board just flown
 D_COMMIT = 0.30                         # estimate frozen this far before the opening
-D_EXIT = {"racing": 0.35, "unknown": 0.60, "unknown_back": 0.35, "finish": 0.30}  # exit point, m
+D_EXIT = {"racing": 0.335, "unknown": 0.577, "unknown_back": 0.263, "finish": 0.30}  # exit point, m
                                         # (shortened where the flight box needs it: exit_distance())
 GATE_ZONE = (-0.80, 0.30)               # along-normal span where speed is capped at V_GATE
 LOOK_BEYOND = 1.0                       # yaw at a point this far past the window: at it from
@@ -170,7 +189,7 @@ R_OPEN_DEFAULT = {"racing": 0.22, "unknown": 0.15}   # opening's inscribed radiu
 GUARD_STOP_M = 0.15                     # off the opening's axis, stop this far from the board's plane
 GUARD_PREV_M = 0.30                     # past a board, get at least this far from it before turning
 GUARD_PUSH_MAX = 0.6                    # m/s, the most the guard pushes away from a board
-K_GUARD = 3.0                           # 1/s: allowed speed towards a board = K_GUARD x distance left
+K_GUARD = 3.31                           # tuned. 1/s: allowed speed towards a board = K_GUARD x distance left
 D_EXIT_MIN = 0.20                       # an exit point is never closer than this past a window
 D_PRE_BOX_MIN = 0.25                    # a run-in shortened by the box is never shorter than this
 # estimate fusion
@@ -180,6 +199,7 @@ JUMP_UNLOCKED = 0.55                    # max jump from the map prior to a first
 JUMP_LOCKED = 0.25                      # max jump once locked, m
 CONFIRM_M = 0.08                        # the map is replaced only when two detections agree: within
 CONFIRM_PER_M = 0.04                    # ... this + this per metre of range (in-plane + half along), m
+SAMPLES_N = 12                          # whole-hole centres kept for the median (locate())
 CONFIRM_DEG = 10.0                      # ... and their normals within this
 BACK_SHIFT_MAX = 0.12                   # run back: max move of the outbound measurement, m
 SCAN_S = 6.0                            # seconds of yaw sweep before flying on the prior alone
@@ -216,6 +236,14 @@ def camera_to_world(p_cam, state):
     world = np.stack([c * body[..., 0] - s * body[..., 1],
                       s * body[..., 0] + c * body[..., 1], body[..., 2]], axis=-1)
     return np.asarray(state.position_m, float) + world
+
+
+class _Predicted:
+    """(ours) A state with its position and velocity replaced (predict())."""
+    def __init__(self, state, p, v):
+        self._s, self.position_m, self.velocity_ms = state, p, v
+    def __getattr__(self, name):
+        return getattr(self._s, name)
 
 
 def world_to_body(v_world, yaw_rad):
@@ -297,6 +325,7 @@ class Estimate:
         self.pending = None
         self.detections = 0
         self.r = r                  # the opening's inscribed radius (m), from detections
+        self.samples = []           # (ours) whole-hole detection centres, for the median
 
     def agrees(self, c1, n1, c2, n2, tol_m):
         """Do two detections (centre, horizontal normal) measure the same opening: centres
@@ -378,6 +407,10 @@ class FinalRacer(Policy):
         self.yaw_seen = None        # (yaw, t) at the last act()
         self.yaw_sum = [0.0, 0.0, 0]  # sum of command x measured rate, of command^2, and count
         self.v_seen = None          # (velocity, t) at the last act(), for the camera tilt
+        self.u_sent = []            # world velocity commands sent (after the gain compensation)
+        self.lagged = True          # True: the real drone's response model; False: exact
+        self.model_err = [0.0, 0.0] # recent squared velocity errors: [lagged, exact]
+        self.v_meas_prev = None     # measured velocity at the last act()
         self.t_prev = None          # time of the last act() call
         self.z_target = None        # our copy of the runtime's height target (see fence())
         self.shaper = SpeedShaper(a_max=A_MAX, a_lat=A_LAT, vz_max=VZ_MAX, j_max=J_MAX)
@@ -547,8 +580,11 @@ class FinalRacer(Policy):
             # gates: the board must face roughly the way we expect, and the centre
             # must not jump (a big jump means another board or a bad plane)
             jump = np.linalg.norm(e.lateral(cd)) + 0.5 * abs(e.along(cd))
+            whole = u_ok and v_ok
+            # a whole hole may jump further once locked: its centre goes into the
+            # median below, where a few bad looks cannot move the estimate
             accepted = np.dot(nd, e.n) >= math.cos(math.radians(40.0)) and \
-                jump <= (JUMP_LOCKED if e.hits >= HITS_LOCK else JUMP_UNLOCKED)
+                jump <= (JUMP_LOCKED if e.hits >= HITS_LOCK and not whole else JUMP_UNLOCKED)
         if not accepted:
             det["mask"] = None                                  # only accepted detections in the FPV
             det["corners"] = None
@@ -578,13 +614,24 @@ class FinalRacer(Policy):
             pc, pn_ = e.pending
             e.c, e.n = 0.5 * (pc + cd), horiz_unit(pn_ + nd)  # the pair replaces the map
             e.pending = None
+            if whole:
+                e.samples = [pc.copy(), cd.copy()]
             e.hits += 1                                         # the first of the pair
             e.detections += 1
             self.n_accepted += 1
         else:
             a = max(0.25, 1.0 / (e.hits + 1))                   # running average, never below 25%
-            e.c = (1 - a) * e.c + a * cd
             e.n = horiz_unit((1 - a) * e.n + a * nd)
+            if whole:
+                e.samples = (e.samples + [cd.copy()])[-SAMPLES_N:]
+            if len(e.samples) >= 3:
+                # ours: the median of the recent whole-hole centres: an irregular
+                # hole's inscribed circle jumps about as the view changes, and a
+                # running average follows every jump (and the gate then locks out
+                # the true centre); the median ignores the outliers
+                e.c = np.median(np.array(e.samples), axis=0)
+            else:
+                e.c = (1 - a) * e.c + a * cd
         # the opening's size, for the board guard: running average of the circles
         r_det = float(det.get("radius_m", 0.0))
         if r_det > 0.0 and e.anchor is None:
@@ -705,6 +752,49 @@ class FinalRacer(Policy):
         r = float(np.clip(r, -YAW_RATE_MAX, YAW_RATE_MAX))
         self.yaw_rate_prev = r
         return r
+
+    def predict(self, state):
+        """(ours) The state the drone will be in when the command we are about
+        to send starts to act: the measured state run forward through the
+        drone's response model (MODEL_*) with the commands already sent. Same
+        time, yaw and everything else; only position and velocity change."""
+        if not PREDICT:
+            return state
+        p = np.asarray(state.position_m, float).copy()
+        v = np.asarray(state.velocity_ms, float).copy()
+        if not np.all(np.isfinite(v)):
+            return state
+        self.choose_model(v)
+        if not self.lagged:
+            return state                                        # it already did what we said
+        dt = 1.0 / 15.0
+        for ax in range(3):
+            d = MODEL_D[ax]
+            for i in range(d):
+                j = d - i                                       # the command sent j frames ago
+                u = self.u_sent[-j][ax] if len(self.u_sent) >= j else v[ax] / MODEL_K[ax]
+                v[ax] += (dt / MODEL_TAU[ax]) * (MODEL_K[ax] * u - v[ax])
+                p[ax] += v[ax] * dt
+        p = p + PRED_EXTRA_S * v
+        return _Predicted(state, p, v)
+
+    def choose_model(self, v):
+        """(ours) Score both models on how well they predicted the horizontal
+        velocity just measured from the one measured a frame before, and keep
+        the better one (with a margin, so it does not flicker)."""
+        vp, self.v_meas_prev = self.v_meas_prev, v.copy()
+        if vp is None or len(self.u_sent) < 4:
+            return
+        dt = 1.0 / 15.0
+        u_lag = self.u_sent[-1 - MODEL_D[0]][:2]                # what reached the drone last frame
+        v_lag = vp[:2] + (dt / MODEL_TAU[:2]) * (MODEL_K[:2] * u_lag - vp[:2])
+        v_exact = self.u_sent[-1][:2]                           # exact: last frame's command
+        for i, vh in enumerate((v_lag, v_exact)):
+            self.model_err[i] = MODEL_FORGET * self.model_err[i] + float(np.sum((v[:2] - vh) ** 2))
+        if self.lagged and self.model_err[1] < 0.5 * self.model_err[0]:
+            self.lagged = False
+        elif not self.lagged and self.model_err[0] < 0.5 * self.model_err[1]:
+            self.lagged = True
 
     def tilt_pose(self, state):
         """(ours) (camera position, camera -> world rotation) for perception,
@@ -976,6 +1066,8 @@ class FinalRacer(Policy):
         seen = None if det is None else self.locate(det, obs.depth_m, state)
 
         v_world, yaw_rate = np.zeros(3), 0.0
+        state_meas = state                                      # ours: perception used this;
+        state = self.predict(state)                             # all motion uses the prediction
         ######## TODO - THE RACE ########
         # Fly self.race.legs in order. For each leg:
         # search    look where the map says it is (leg.centre) until your
@@ -1096,12 +1188,16 @@ class FinalRacer(Policy):
 
         v_world = self.board_guard(v_world, state)              # never into a board
         v_world = self.fence(v_world, state)                    # never out of the flight box
+        v_world = np.asarray(v_world, float).copy()
+        if PREDICT and self.lagged:
+            v_world[:2] /= MODEL_K[:2] ** GAIN_COMP             # the drone flies 0.886 x the command
         h = math.hypot(v_world[0], v_world[1])                  # the runtime's speed envelope
         if h > V_CMD_MAX:
-            v_world = v_world.copy()
             v_world[:2] *= V_CMD_MAX / h
+        self.u_sent = (self.u_sent + [v_world.copy()])[-6:]
         yaw_rate = self.yaw_command(yaw, yaw_des, t)
         self.t_prev = t
+        state = state_meas
         ######## END TODO ########
 
         if self.fpv is not None:
