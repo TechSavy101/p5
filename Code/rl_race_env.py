@@ -90,7 +90,10 @@ WHAT THE NETWORK SEES (OBS_DIM numbers, all things the policy may know on race d
               measured after it (velocity, yaw rate, height), so the
               network can tell which drone it is flying
 The world's TRUE layout (course_spec) is never an input to the policy. Neither
-are the gate fields of state, which Wrapper.py hides.
+are the gate fields of state, which Wrapper.py hides. With state_noise (StateNoise)
+the position, yaw and velocity above, the history and where perception places its
+detections all come from the pose as Vicon would report it (truth + noise and drift),
+not the simulator's exact pose.
 
 WHAT ONLY THE CRITIC SEES (critic_obs(), PRIV_DIM numbers)
 ----------------------------------------------------------
@@ -202,6 +205,11 @@ train_racer.py logs per finished episode.
                 the episode as a failure (terminated, not bootstrapped as a
                 time-out) and pays crash_penalty: hovering until the clock runs
                 out is no cheaper than a crash.
+    blind       blind_penalty on passing an outbound board (a racing window or the
+                unknown window) whose estimate no detection was folded into: flown on
+                the map alone (a lone detection still waiting for a second to agree
+                with it does not count, locate()). Never on the run back, whose legs
+                start from the outbound measurement, nor at the finish.
     time        finishing pays max(finish_bonus_min, finish_bonus x (1 - t / max_time_s)), on top of
                 the stage points, so a faster finish earns more; plus a small
                 per-step penalty.
@@ -256,7 +264,7 @@ REF_DIM = 1 + 3 + 3 * len(REF_AHEAD_M) + 2
 PRIV_DIM = 3 + 6 + REF_DIM + DYN_DIM
 # the reward's terms, in the order RaceVecEnv sums and logs them (info["reward_terms"])
 REWARD_TERMS = ("score", "gate", "miss", "progress", "align", "look", "info", "close_call", "slow", "smooth",
-                "step", "crash", "finish", "stall", "timeout")
+                "step", "crash", "finish", "stall", "timeout", "blind")
 # random starts (RaceVecEnv(random_start=True)): a point on the world's reference path
 # at least this far before the next opening's plane, by its kind: room to see a window
 # on the way out; behind the unknown window (its run back) and before the finish the
@@ -287,7 +295,7 @@ class LayoutNoise:
     that grows with range and with how obliquely the board is seen:
         sd = (jitter + jitter_per_m x range) / max(cos(view angle to the board's normal), 0.3)
     FinalRacer.locate() then treats it as a real detection: rejected if it jumps too far
-    or faces the wrong way, else blended into the estimate (the first replaces the map's
+    or faces the wrong way, else blended into the estimate (two that agree replace the map's
     prior; later ones are a running average; the run back only nudges the outbound
     measurement). Without fuse, each accepted whole-hole detection replaces the estimate.
     However far or oblique the look, a measured centre stays in the hole: at most
@@ -301,6 +309,32 @@ class LayoutNoise:
     jitter_yaw_deg: float = 1.0     # ... on the facing, sd, at 0 m
     jitter_yaw_per_m_deg: float = 1.5   # ... plus this per metre (1 m: 2.5 deg, 3 m: 5.5 deg)
     fuse: bool = True               # blend detections as locate() does; False: each replaces
+
+
+@dataclass
+class StateNoise:
+    """The drone's pose as Vicon reports it, not the simulator's truth.
+
+    Everything the policy is told uses this pose: its position and yaw, the velocity
+    measured from it (the change over the frame, as the runtime measures it), the
+    yaw rate in its history, the leg bookkeeping and where perception puts what it
+    detects (the camera's pose). Images are still taken from the TRUE pose, and
+    physics, crashes, scoring and the critic use the truth.
+
+    Per axis: white noise each frame, plus a slow drift (a first-order Gauss-Markov
+    process with time constant drift_tau_s, drawn afresh each episode). Sized from
+    SYSID_RESULTS.md's hover figures: position sd 2.3-3.7 mm, velocity sd
+    0.010-0.015 m/s, yaw sd 0.96 deg. White position noise of 0.7 mm alone gives
+    0.7 mm x sqrt(2) x 15 Hz = 0.015 m/s on the measured velocity; the drift is the
+    rest of the position sd and barely touches the velocity."""
+    pos_white_m: float = 0.0007     # sd per axis, each frame
+    pos_drift_m: float = 0.003      # sd of the slow drift, per axis
+    yaw_white_deg: float = 0.5
+    yaw_drift_deg: float = 0.8
+    drift_tau_s: float = 1.0
+
+    def any(self) -> bool:
+        return any(x > 0 for x in (self.pos_white_m, self.pos_drift_m, self.yaw_white_deg, self.yaw_drift_deg))
 
 
 def world_boxes(env, w):
@@ -453,6 +487,7 @@ class RewardConfig:
     timeout_as_failure: bool = False   # running out of time: terminated, pays crash_penalty
     info_weight: float = 0.0        # per metre the estimate of the leg flown to gets closer to the truth
     info_yaw_m_per_rad: float = 0.5  # ... its facing error counted as this many metres per radian
+    blind_penalty: float = 0.0      # passing an outbound board no detection was folded into (flown on the map)
     finish_at_last_board: bool = True  # the course is complete past its last board (gate_1_back),
                                        # not the finish line: the finish gate is left out of the
                                        # course and its stage's points are paid at the last board
@@ -466,7 +501,8 @@ class RaceVecEnv:
                  splat_backend: str = "auto", contract: Optional[str] = None,
                  random_start: bool = False, random_start_prob: float = 1.0,
                  random_start_focus: float = 0.0,
-                 noise: LayoutNoise = LayoutNoise(), dynamics: Optional[DynamicsConfig] = None):
+                 noise: LayoutNoise = LayoutNoise(), dynamics: Optional[DynamicsConfig] = None,
+                 state_noise: Optional[StateNoise] = None):
         """images: what perception is handed.
              "mjx"    depth from MJX ray casting against the MuJoCo boards, depth_width
                       wide; no RGB (crazyflow_env.render_depth_all).
@@ -489,6 +525,8 @@ class RaceVecEnv:
         random_start_focus: the fraction of random starts placed on the stretch before one
             of FOCUS_LEG_NAMES (the window, the turnaround behind it, the first gate back),
             one of them drawn uniformly; the rest are drawn over the whole path.
+        state_noise: the pose the policy and perception are told is the truth plus this
+            (StateNoise: Vicon's noise); None: the exact pose.
         """
         if images not in ("mjx", "splat", "noise"):
             raise ValueError("images %r: mjx, splat or noise" % images)
@@ -541,6 +579,13 @@ class RaceVecEnv:
         # velocity as splat_hitl's runtime measures it: the change in position over
         # the last frame, zero on a run's first frame (not crazyflow's true velocity)
         self.vel = np.zeros((self.n, 3))
+        # the pose as measured (StateNoise), from which self.vel is measured
+        self.state_noise = state_noise if state_noise is not None and state_noise.any() else None
+        self.state_rng = np.random.default_rng(seed + 130363)
+        self.p_meas = np.zeros((self.n, 3))
+        self.yaw_meas = np.zeros(self.n)
+        self.drift_p = np.zeros((self.n, 3))
+        self.drift_yaw = np.zeros(self.n)
         self._seed = seed
         self.random_start = bool(random_start)
         self.random_start_prob = float(random_start_prob)
@@ -668,6 +713,34 @@ class RaceVecEnv:
         yaw = Rotation.from_quat(np.asarray(st.quat[:, 0])).as_euler("xyz")[:, 2]
         return p, self.vel.copy(), yaw
 
+    def _measure(self, p, yaw, mask=None, fresh=False):
+        """The pose Vicon reports for the worlds in mask (default all), from the TRUE p, yaw:
+        StateNoise's white noise plus its drift, which moves on by one frame (fresh: drawn
+        anew, at an episode's start). Returns every world's measured (p (n, 3), yaw (n,))."""
+        mask = np.ones(self.n, bool) if mask is None else np.asarray(mask, bool)
+        sn = self.state_noise
+        if sn is None:
+            self.p_meas[mask], self.yaw_meas[mask] = p[mask], yaw[mask]
+            return self.p_meas.copy(), self.yaw_meas.copy()
+        k = int(mask.sum())
+        rng = self.state_rng
+        ys, yw = math.radians(sn.yaw_drift_deg), math.radians(sn.yaw_white_deg)
+        if fresh:                                       # the drift's stationary spread
+            self.drift_p[mask] = rng.normal(0.0, sn.pos_drift_m, (k, 3))
+            self.drift_yaw[mask] = rng.normal(0.0, ys, k)
+        else:
+            a = math.exp(-self.dt / max(sn.drift_tau_s, 1e-6))
+            b = math.sqrt(1.0 - a * a)
+            self.drift_p[mask] = a * self.drift_p[mask] + b * rng.normal(0.0, sn.pos_drift_m, (k, 3))
+            self.drift_yaw[mask] = a * self.drift_yaw[mask] + b * rng.normal(0.0, ys, k)
+        self.p_meas[mask] = p[mask] + self.drift_p[mask] + rng.normal(0.0, sn.pos_white_m, (k, 3))
+        self.yaw_meas[mask] = racer_mod.wrap_pi(yaw[mask] + self.drift_yaw[mask] + rng.normal(0.0, yw, k))
+        return self.p_meas.copy(), self.yaw_meas.copy()
+
+    def measured(self):
+        """What the policy was last told: measured position, velocity and yaw (n, ...)."""
+        return self.p_meas.copy(), self.vel.copy(), self.yaw_meas.copy()
+
     def _policy_state(self, w, p, v, yaw):
         """What Wrapper.py hands a policy: no gate fields."""
         return PolicyState(t_s=float(self.t[w]), position_m=p[w].copy(), velocity_ms=v[w].copy(),
@@ -699,6 +772,7 @@ class RaceVecEnv:
                 ws = list(starts)
                 self.env.place_drones(ws, [starts[w][0] for w in ws], [starts[w][1] for w in ws])
         p, v, yaw = self._states()
+        pm, ym = self._measure(p, yaw, mask, fresh=True)    # what the policy is told (StateNoise)
         for w in np.flatnonzero(mask):
             spec = self.env.course_spec(w)
             self.specs[w] = spec
@@ -745,12 +819,12 @@ class RaceVecEnv:
             self.best_t[w] = 0.0
             self.obstacles[w] = self._world_boxes(w)
             self.clearance[w] = self._clearance(w, p[w]) - self.rcfg.crash_clearance_m
-            self.commanders[w].reset(yaw[w], p[w, 2])       # the runtime's hold_altitude_m
-            self.last_cmd[w] = (0.0, 0.0, 0.0, p[w, 2])
+            self.commanders[w].reset(ym[w], pm[w, 2])       # the runtime's hold_altitude_m, from Vicon
+            self.last_cmd[w] = (0.0, 0.0, 0.0, pm[w, 2])
         self.plant.reset(mask)                           # and a new drone, with `dynamics`
-        self.history.observe(p, v, yaw, self.dt, mask)
-        self._perceive(mask, p, v, yaw)
-        return self._obs(p, v, yaw)
+        self.history.observe(pm, v, ym, self.dt, mask)
+        self._perceive(mask, p, yaw, pm, v, ym)
+        return self._obs(pm, v, ym, p, yaw)
 
     def _passed(self, w) -> int:
         """Openings of world w's full course (spec["gates"], the finish included) counted as
@@ -860,6 +934,17 @@ class RaceVecEnv:
         self.render_s += time.perf_counter() - t0
         return rgb, dep
 
+    def _blind(self, w, k) -> bool:
+        """Was world w's leg k flown through without a detection: an outbound board whose
+        estimate no detection was folded into (still the map's prior; a lone detection
+        waiting for a second to agree does not count)? Never for the run back (its estimate
+        starts from the outbound measurement) or the finish (not a board)."""
+        leg = self.true_legs[w][k]
+        if leg.back or leg.kind == "finish":
+            return False
+        e = self.racers[w].est.get(k)
+        return e is None or e.detections == 0
+
     def _estimate_error(self, w, k) -> float:
         """World w's racer: how far its estimate of leg k is from the TRUE opening (m):
         the centre's error plus the facing's (info_yaw_m_per_rad per radian). 0 past
@@ -873,9 +958,11 @@ class RaceVecEnv:
         da = abs(math.atan2(math.sin(da), math.cos(da)))
         return float(np.linalg.norm(e.c - tl.centre)) + self.rcfg.info_yaw_m_per_rad * da
 
-    def _perceive(self, mask, p, v, yaw):
+    def _perceive(self, mask, p, yaw, pm, v, ym):
         """FinalRacer.act()'s leg bookkeeping, then its perception, for the worlds in mask:
-        updates the racers' estimates and self.seen."""
+        updates the racers' estimates and self.seen. p, yaw: the TRUE pose (the camera's
+        image is taken from it); pm, v, ym: the measured pose and velocity (StateNoise),
+        all the racer is told."""
         t0 = time.perf_counter()
         # level camera at each drone's position and yaw (see image())
         depth = (self.env.render_depth_all(positions=p, yaws=yaw)
@@ -883,10 +970,10 @@ class RaceVecEnv:
         self.render_s += time.perf_counter() - t0
         for w in np.flatnonzero(mask):
             r = self.racers[w]
-            state = self._policy_state(w, p, v, yaw)
+            state = self._policy_state(w, pm, v, ym)
             # the leg bookkeeping act() keeps (crossing the ESTIMATED plane), the
             # freeze follow_leg() applies D_COMMIT before the opening, and the mode
-            leg = race_obs.advance_legs(r, p[w])
+            leg = race_obs.advance_legs(r, pm[w])
             if leg is None:
                 self.seen[w] = False
                 continue
@@ -896,7 +983,7 @@ class RaceVecEnv:
                 self.seen[w] = False
                 continue
             if self.noise is not None:
-                seen = self._noisy_estimate(w, r, p[w], yaw[w])
+                seen = self._noisy_estimate(w, r, p[w], yaw[w], pm[w], ym[w])
             else:
                 rgb, dep = self.image(w, p, yaw, depth)
                 if leg.kind == "racing":
@@ -1008,13 +1095,18 @@ class RaceVecEnv:
         hit = (near <= far) & (far > 0.0) & (near < t_board)
         return float(hit.any(0).mean())
 
-    def _noisy_estimate(self, w, r, p, yaw):
+    def _noisy_estimate(self, w, r, p, yaw, pm=None, ym=None):
         """images="noise": if the racer would look and the finder would see the opening
         (_finder_sees), measure it with noise (LayoutNoise) and hand that to the racer's own
         locate(), which accepts or rejects it and folds it in. Returns the new centre, or
-        None (not seen, or rejected), as locate() does."""
+        None (not seen, or rejected), as locate() does. p, yaw: the TRUE pose (what the
+        camera sees); pm, ym: the measured one (StateNoise; default the true one), which the
+        racer decides by and which places the measurement, as a real detection is placed
+        from the camera's reported pose."""
+        pm = p if pm is None else pm
+        ym = yaw if ym is None else ym
         e = r.estimate(r.leg)
-        if e.frozen or -e.along(p) <= racer_mod.NO_DETECT_RANGE:
+        if e.frozen or -e.along(pm) <= racer_mod.NO_DETECT_RANGE:
             return None                                     # _find_opening() would not look
         trust = self._finder_sees(w, r.leg, p, yaw)
         if trust is None:
@@ -1037,7 +1129,15 @@ class RaceVecEnv:
         in_plane *= min(1.0, r_max / max(float(np.linalg.norm(in_plane)), 1e-9))
         m_c = tl.centre + along + in_plane
         m_n = _turn(n_t, dyaw + self.noise_rng.normal(0.0, sd_yaw))
-        det = {"centre": m_c, "centroid": m_c, "normal": m_n, "trust": trust,
+        # seen from the true pose, placed from the measured one: the camera frame is
+        # where Vicon says, so the pose's error moves (and turns) the measurement with it
+        dy = float(ym - yaw)
+        if dy or np.any(pm != p):
+            cy, sy = math.cos(dy), math.sin(dy)
+            rel = m_c - p
+            m_c = pm + np.array([cy * rel[0] - sy * rel[1], sy * rel[0] + cy * rel[1], rel[2]])
+            m_n = _turn(m_n, dy)
+        det = {"centre": m_c, "centroid": m_c, "normal": m_n, "trust": trust, "range_m": dist,
                # the image's horizontal and vertical on the (upright) board
                "axes": (np.array([m_n[1], -m_n[0], 0.0]), np.array([0.0, 0.0, -1.0]))}
         seen = r.locate(det, None, None)
@@ -1047,10 +1147,11 @@ class RaceVecEnv:
         return seen
 
     # ------------------------------------------------------------------ observation
-    def _obs(self, p, v, yaw) -> np.ndarray:
-        """Every world's observation (race_obs.build_obs, the one RLRacer builds); also
-        updates the critic's privileged inputs (critic_obs()) to match it."""
-        self.cobs = self._critic_obs(p, yaw)
+    def _obs(self, p, v, yaw, p_true=None, yaw_true=None) -> np.ndarray:
+        """Every world's observation (race_obs.build_obs, the one RLRacer builds) from the
+        measured p, v, yaw; also updates the critic's privileged inputs (critic_obs()) to
+        match it, from the TRUE pose (p_true, yaw_true; default the measured one)."""
+        self.cobs = self._critic_obs(p if p_true is None else p_true, yaw if yaw_true is None else yaw_true)
         past = self.history.features()
         return np.stack([race_obs.build_obs(self.racers[w], p[w], v[w], yaw[w], self.seen[w], past[w])
                          for w in range(self.n)])
@@ -1060,9 +1161,11 @@ class RaceVecEnv:
         a = np.clip(np.asarray(actions, float).reshape(self.n, ACT_DIM), -1.0, 1.0)
         rc = self.rcfg
         p0, v0, yaw0 = self._states()
+        pm0, ym0 = self.p_meas.copy(), self.yaw_meas.copy()     # what the runtime was told
 
         # 1. the command Wrapper.py would send for this action, from each drone's own pose
-        cmds = [self.commanders[w].command(a[w], yaw0[w]) for w in range(self.n)]
+        # (as Vicon reports it: the runtime turns the body command by the measured yaw)
+        cmds = [self.commanders[w].command(a[w], ym0[w]) for w in range(self.n)]
         a_prev = self.history.last.copy()          # the last action sent (zeros: none yet)
         first = self.t == 0.0                            # an episode's first frame: no smooth charge
         self.last_cmd = hover_array(cmds)
@@ -1075,11 +1178,12 @@ class RaceVecEnv:
         self.t += self.dt
         if self.noise is None:
             self.env._sync()                            # MJX: the depth render
-        p, _, yaw = self._states()
-        self.vel = (p - p0) / self.dt                   # measured, as the runtime does
+        p, _, yaw = self._states()                      # the truth: physics, crashes, scoring, critic
+        pm, ym = self._measure(p, yaw)                  # what the policy is told (StateNoise)
+        self.vel = (pm - pm0) / self.dt                 # measured, as the runtime does
         v = self.vel.copy()
 
-        self.history.observe(p, v, yaw, self.dt)
+        self.history.observe(pm, v, ym, self.dt)
 
         # 3. crashes and scoring
         gaps = self._gaps(p0, p)                        # left to the crash boundary, over the frame
@@ -1101,6 +1205,8 @@ class RaceVecEnv:
                 if ev.kind == PASSED:
                     k = ev.index + 1 if rc.gate_bonus_ramp else 1   # the course's k-th window
                     T["gate"][w] += rc.gate_bonus * k               # 0 turns the bonus off
+                    if rc.blind_penalty and self._blind(w, ev.index):
+                        T["blind"][w] += rc.blind_penalty
                 elif ev.kind == MISSED:
                     T["miss"][w] += rc.miss_penalty
             pts = score(self.specs[w], self._passed(w))[0]
@@ -1161,7 +1267,7 @@ class RaceVecEnv:
         k_info = [self.racers[w].leg for w in range(self.n)]
         err0 = (np.array([self._estimate_error(w, k_info[w]) if live[w] else 0.0 for w in range(self.n)])
                 if rc.info_weight else None)
-        self._perceive(live, p, v, yaw)
+        self._perceive(live, p, yaw, pm, v, ym)
         if rc.info_weight:
             err1 = np.array([self._estimate_error(w, k_info[w]) if live[w] else 0.0 for w in range(self.n)])
             T["info"] = rc.info_weight * (err0 - err1)
@@ -1172,7 +1278,7 @@ class RaceVecEnv:
         terms = np.stack([T[k] for k in REWARD_TERMS], axis=1)
         reward = terms.sum(axis=1)
         self.ep_terms += terms
-        obs = self._obs(p, v, yaw)
+        obs = self._obs(pm, v, ym, p, yaw)
 
         info.update(hover_cmd=self.last_cmd.copy(), points=self.pts.copy(),time_s=self.t.copy(), crashed=crashed, complete=finished,
                     touched=touched, outside=outside, low=low, stalled=stalled, timed_out=out_of_time, clearance=self.clearance.copy(),

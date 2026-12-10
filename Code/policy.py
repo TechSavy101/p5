@@ -142,6 +142,9 @@ HITS_LOCK = 2                           # detections before the estimate is trus
 NO_DETECT_RANGE = 0.45                  # closer than this the hole is clipped: stop detecting
 JUMP_UNLOCKED = 0.55                    # max jump from the map prior to a first detection, m
 JUMP_LOCKED = 0.25                      # max jump once locked, m
+CONFIRM_M = 0.08                        # the map is replaced only when two detections agree: within
+CONFIRM_PER_M = 0.04                    # ... this + this per metre of range (in-plane + half along), m
+CONFIRM_DEG = 10.0                      # ... and their normals within this
 BACK_SHIFT_MAX = 0.12                   # run back: max move of the outbound measurement, m
 SCAN_S = 6.0                            # seconds of yaw sweep before flying on the prior alone
 
@@ -239,6 +242,10 @@ class Estimate:
     anchor  run back only: the centre measured on the way out; detections from
             behind may move c at most BACK_SHIFT_MAX away from it
     frozen  True once committed: no more updates
+    pending (centre, normal) of a first detection waiting for a second that agrees
+            with it before it replaces the map (locate()); None: no such detection
+    detections  detections actually folded into c (hits can also be set by hand,
+            e.g. "flying on the prior"); 0: c is still the prior
     """
 
     def __init__(self, centre, normal, hits=0, anchor=None):
@@ -247,6 +254,17 @@ class Estimate:
         self.hits = int(hits)
         self.anchor = None if anchor is None else np.asarray(anchor, float).copy()
         self.frozen = False
+        self.pending = None
+        self.detections = 0
+
+    def agrees(self, c1, n1, c2, n2, tol_m):
+        """Do two detections (centre, horizontal normal) measure the same opening: centres
+        within tol_m (in-plane distance + half the distance along this estimate's normal)
+        and normals within CONFIRM_DEG?"""
+        d = np.asarray(c2, float) - np.asarray(c1, float)
+        along = float(np.dot(d, self.n))
+        apart = float(np.linalg.norm(d - along * self.n)) + 0.5 * abs(along)
+        return apart <= tol_m and float(np.dot(n1, n2)) >= math.cos(math.radians(CONFIRM_DEG))
 
     def along(self, p):
         """Signed distance of p along the normal: negative before the opening,
@@ -497,12 +515,31 @@ class FinalRacer(Policy):
                 c = e.anchor + dc / np.linalg.norm(dc) * BACK_SHIFT_MAX
             e.c = c
         elif e.hits == 0:
-            e.c, e.n = cd, nd                                   # first sighting replaces the map
+            # the first sighting replaces the map, but only once a second one agrees with it:
+            # a single poor look (a hole clipped by the frame up close) must not move the
+            # target. Until then the map stays and the detection waits (not counted as seen);
+            # one that disagrees takes its place
+            rng = det.get("range_m")
+            if rng is None:
+                rng = 0.0 if state is None else float(np.linalg.norm(cd - np.asarray(state.position_m, float)))
+            tol = CONFIRM_M + CONFIRM_PER_M * float(rng)
+            if e.pending is None or not e.agrees(e.pending[0], e.pending[1], cd, nd, tol):
+                e.pending = (cd, nd)
+                det["mask"] = None                              # not accepted (yet): not in the FPV
+                det["corners"] = None
+                return None
+            pc, pn_ = e.pending
+            e.c, e.n = 0.5 * (pc + cd), horiz_unit(pn_ + nd)  # the pair replaces the map
+            e.pending = None
+            e.hits += 1                                         # the first of the pair
+            e.detections += 1
+            self.n_accepted += 1
         else:
             a = max(0.25, 1.0 / (e.hits + 1))                   # running average, never below 25%
             e.c = (1 - a) * e.c + a * cd
             e.n = horiz_unit((1 - a) * e.n + a * nd)
         e.hits += 1
+        e.detections += 1
         self.n_accepted += 1
         return e.c.copy()
         ######## END TODO ########

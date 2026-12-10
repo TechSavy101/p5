@@ -164,7 +164,10 @@ rather than a wrong answer. It takes about 5–15 ms per frame.
 * **Fusion.** A detection is kept if its normal is within 40° of the estimate
   and its centre within 0.55 m (first detection) or 0.25 m (locked) of it.
   If the image frame cuts the hole on one side, only the other axis is used.
-  Running average with weight max(0.25, 1/(n+1)). Locked after 2 detections,
+  The map is replaced only when two detections agree (centres within
+  0.08 m + 0.04 m per metre of range, normals within 10°): it is replaced by
+  their average. Until then the first one waits, and one that disagrees takes
+  its place. After that, a running average with weight max(0.25, 1/(n+1)). Locked after 2 detections,
   frozen 0.30 m before the opening.
 
 ### Motion (`policy.py`: `follow_leg()`, `trajectory.py`)

@@ -87,7 +87,7 @@ sys.path.insert(0, HERE)
 from crazyflow_env import PerturbConfig                     # noqa: E402
 from hover_dynamics import DynamicsConfig                   # noqa: E402
 from rl_race_env import (ACT_DIM, N_LEGS, OBS_DIM, PRIV_DIM, REWARD_TERMS, LayoutNoise,   # noqa: E402
-                         RaceVecEnv, RewardConfig)
+                         RaceVecEnv, RewardConfig, StateNoise)
 
 
 # --------------------------------------------------------------------------- #
@@ -140,6 +140,11 @@ class PPOConfig:
     noise_jitter_per_m: float = LayoutNoise.jitter_per_m
     noise_jitter_yaw_per_m_deg: float = LayoutNoise.jitter_yaw_per_m_deg
     noise_fuse: bool = LayoutNoise.fuse
+    # the pose the policy is told: the truth + Vicon-like noise (rl_race_env.StateNoise; all 0: exact)
+    state_noise_pos_m: float = StateNoise.pos_white_m
+    state_noise_drift_m: float = StateNoise.pos_drift_m
+    state_noise_yaw_deg: float = StateNoise.yaw_white_deg
+    state_noise_yaw_drift_deg: float = StateNoise.yaw_drift_deg
     splat_backend: str = "auto"
     dynamics: str = "random"        # the drone: "nominal", "random" or "wrapper" (hover_dynamics.DynamicsConfig)
     dyn_ideal_prob: float = DynamicsConfig.ideal_prob   # "random": share of episodes on Wrapper.py's SimDrone
@@ -361,7 +366,10 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
                                         jitter_yaw_deg=cfg.noise_jitter_yaw_deg,
                                         jitter_per_m=cfg.noise_jitter_per_m,
                                         jitter_yaw_per_m_deg=cfg.noise_jitter_yaw_per_m_deg,
-                                        fuse=cfg.noise_fuse))
+                                        fuse=cfg.noise_fuse),
+                      state_noise=StateNoise(pos_white_m=cfg.state_noise_pos_m, pos_drift_m=cfg.state_noise_drift_m,
+                                             yaw_white_deg=cfg.state_noise_yaw_deg,
+                                             yaw_drift_deg=cfg.state_noise_yaw_drift_deg))
 
 
 def scheduled_log_std(cfg: PPOConfig, steps: int) -> float:
@@ -693,7 +701,7 @@ def finish_actions(env: RaceVecEnv, actions):
     import race_obs
     from policy import body_to_world, world_to_body
     a = np.array(actions, float)
-    p, v, yaw = env._states()
+    p, v, yaw = env.measured()                      # what the racer is told (StateNoise)
     for w, racer in enumerate(env.racers):
         if racer.scripted is None:
             racer.z_target = float(env.commanders[w].altitude_sp)   # fence(): the height commanded so far
@@ -988,6 +996,15 @@ def main(argv=None):
                     help="--noise: ... plus this per metre of range (deg/m)")
     ap.add_argument("--noise-no-fuse", action="store_true",
                     help="--noise: each detection replaces the estimate (default: blended as FinalRacer.locate() does)")
+    ap.add_argument("--state-noise-pos", type=float, default=StateNoise.pos_white_m,
+                    help="white noise on the position the policy is told, sd per axis each frame (m); "
+                         "0.7 mm gives the real 0.015 m/s on the measured velocity")
+    ap.add_argument("--state-noise-drift", type=float, default=StateNoise.pos_drift_m,
+                    help="... plus a slow drift (1 s time constant), sd per axis (m)")
+    ap.add_argument("--state-noise-yaw", type=float, default=StateNoise.yaw_white_deg,
+                    help="white noise on the yaw the policy is told, sd each frame (deg)")
+    ap.add_argument("--state-noise-yaw-drift", type=float, default=StateNoise.yaw_drift_deg,
+                    help="... plus a slow drift, sd (deg). All four 0: the exact pose")
     ap.add_argument("--splat-backend", choices=("auto", "gpu", "cpu"), default=None,
                     help="with --splat: gsplat on the GPU, numpy on the CPU, or auto (default)")
     ap.add_argument("--score_weight", type=float, default=1.0, help = "Course score weight.")
@@ -1045,6 +1062,9 @@ def main(argv=None):
                          "closer to the truth (centre error + --info_yaw_m_per_rad x facing error); 0: off.")
     ap.add_argument("--info_yaw_m_per_rad", type=float, default=RewardConfig.info_yaw_m_per_rad,
                     help="Facing error counted as this many metres per radian in --info_weight's error.")
+    ap.add_argument("--blind_penalty", type=float, default=RewardConfig.blind_penalty,
+                    help="Paid on passing an outbound board no detection was folded into (flown on the "
+                         "map alone); never on the run back (<= 0; 0: off).")
     ap.add_argument("--require_finish_line", action="store_true",
                     help="the course is complete only across the finish line (the 9th gate), "
                          "not past the last board (gate_1_back), the default")
@@ -1082,7 +1102,9 @@ def main(argv=None):
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
                     noise_jitter_m=a.noise_jitter, noise_jitter_yaw_deg=a.noise_jitter_yaw,
                     noise_jitter_per_m=a.noise_jitter_per_m, noise_jitter_yaw_per_m_deg=a.noise_jitter_yaw_per_m,
-                    noise_fuse=not a.noise_no_fuse)
+                    noise_fuse=not a.noise_no_fuse,
+                    state_noise_pos_m=a.state_noise_pos, state_noise_drift_m=a.state_noise_drift,
+                    state_noise_yaw_deg=a.state_noise_yaw, state_noise_yaw_drift_deg=a.state_noise_yaw_drift)
     perturb = PerturbConfig(shift_m=a.shift, yaw_deg=a.yaw, dz_m=a.dz, unknown_hole=a.hole,
                             mirror_prob=a.mirror_prob)
     run_dir = os.path.join(os.path.dirname(HERE), "runs", a.run)
@@ -1121,7 +1143,8 @@ def main(argv=None):
                                      stall_penalty=a.stall_penalty, stall_as_crash=a.stall_as_crash,
                                      timeout_as_failure=a.timeout_as_failure,
                                      finish_at_last_board=not a.require_finish_line,
-                                     info_weight=a.info_weight, info_yaw_m_per_rad=a.info_yaw_m_per_rad), run_dir, resume=a.resume)
+                                     info_weight=a.info_weight, info_yaw_m_per_rad=a.info_yaw_m_per_rad,
+                                     blind_penalty=a.blind_penalty), run_dir, resume=a.resume)
     return 0
 
 

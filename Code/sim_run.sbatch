@@ -26,8 +26,12 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # drone starts at the beginning of the course (no --random_start).
 # Stopping is a failure as costly as a crash: a stall (3 s without getting 0.3 m
 # closer to the next opening) or running out of time pays the crash penalty.
+# Flying through an outbound board on the map alone (no detection folded into its estimate)
+# costs --blind_penalty: less than a crash or a stall, so a blind pass still beats giving up.
+# The pose the policy is told carries Vicon-like noise (StateNoise, on by default:
+# --state-noise-pos/-drift/-yaw/-yaw-drift, all 0 to turn it off).
 # Arguments given to sbatch ("$@") come last and override any of these.
-REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty -2.0 --crash_clearance 0.06 --align_weight 0 --look_penalty -10 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_penalty -300 --slow_penalty -.75 --timeout_as_failure"
+REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty -2.0 --crash_clearance 0.06 --align_weight 0 --look_penalty -10 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_penalty -300 --slow_penalty -.75 --timeout_as_failure --blind_penalty -100"
 STARTS=""
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
