@@ -56,6 +56,8 @@ BOX_MID = 0.5 * (BOX_MIN + BOX_MAX)
 BOX_HALF = 0.5 * (BOX_MAX - BOX_MIN)
 ACTION_SCALE = 1.5                              # p5_contract.json action.scale, m/s
 MAX_YAW_RATE = math.radians(90.0)               # splat_hitl Limits.max_yaw_rate_rad_s
+LOOK_BEYOND_M = 1.0                             # training starts facing a point this far past the
+                                                # next window (flyby's rule); RLRacer turns to it first
 
 
 def _racer_mod():

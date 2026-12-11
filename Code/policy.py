@@ -202,6 +202,15 @@ CONFIRM_PER_M = 0.04                    # ... this + this per metre of range (in
 SAMPLES_N = 12                          # whole-hole centres kept for the median (locate())
 CONFIRM_DEG = 10.0                      # ... and their normals within this
 BACK_SHIFT_MAX = 0.12                   # run back: max move of the outbound measurement, m
+# camera tilt: the runtime reports the yaw only, but its camera rolls and pitches with the
+# drone (the HITL renders at the full attitude). A hover controller points its thrust along
+# the acceleration it makes, so TiltEstimate guesses the thrust axis from the last measured
+# acceleration and the last two velocity errors it was commanded to close
+G_MS2 = 9.81
+TILT_W = (0.72, 0.55, 0.34)             # a = w0 * dv/dt + w1 * (u[k-1] - v) + w2 * (u[k-2] - v): fit to
+                                        # HoverPlant, 16 random drones: 3.5 deg median error, 6.9 at p90
+                                        # (assuming a level camera: 14.4 and 20.9)
+TILT_MAX_DEG = 35.0                     # an estimate is never tilted further than this
 SCAN_S = 6.0                            # seconds of yaw sweep before flying on the prior alone
 D_LOOK_UNKNOWN = 1.10                   # unknown window still unseen: stop and look from this far
                                         # out (closer, the frame cuts its irregular hole, and
@@ -228,8 +237,73 @@ def pixel_to_camera(u, v, depth_m, K):
     return np.stack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z], axis=-1)
 
 
+class TiltEstimate:
+    """The camera's roll and pitch, which the runtime does not report (TILT_W).
+
+    Each frame: update(v, t) with the measured velocity before perception, and
+    command(v_world) with the velocity sent after it. camera_R(yaw) is then the
+    camera -> world rotation (x right, y down, z forward) for ApertureFinder.find().
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.v = None                   # the last measured velocity (xy) and its time
+        self.t = None
+        self.a = np.zeros(2)            # measured acceleration (xy)
+        self.u = [None, None]           # the last two world velocity commands (xy), newest first
+
+    def update(self, v_world, t_s):
+        v = np.asarray(v_world, float)[:2].copy()
+        t = float(t_s)
+        if self.v is None or self.t is None:
+            self.a = np.zeros(2)
+        elif t > self.t:
+            self.a = (v - self.v) / float(np.clip(t - self.t, 1.0 / 60.0, 0.2))
+        else:
+            return                      # the same frame again: keep what we had
+        self.v, self.t = v, t
+
+    def command(self, v_world):
+        self.u = [np.asarray(v_world, float)[:2].copy(), self.u[0]]
+
+    def accel(self) -> np.ndarray:
+        """The horizontal acceleration the thrust is tilted for (m/s^2, world xy)."""
+        if self.v is None:
+            return np.zeros(2)
+        a = TILT_W[0] * self.a
+        for w, u in zip(TILT_W[1:], self.u):
+            if u is not None:
+                a = a + w * (u - self.v)
+        lim = G_MS2 * math.tan(math.radians(TILT_MAX_DEG))
+        n = float(np.linalg.norm(a))
+        return a * (lim / n) if n > lim else a
+
+    def camera_R(self, yaw) -> np.ndarray:
+        a = self.accel()
+        return tilted_cam_rot(yaw, np.array([a[0], a[1], G_MS2]))
+
+
+def tilted_cam_rot(yaw, up):
+    """Camera -> world rotation (x right, y down, z forward) of a camera looking along the
+    body's x, for a body R = Rz(yaw) Ry(pitch) Rx(roll) (the yaw Vicon reports) whose z axis
+    (thrust) points along `up`."""
+    z = np.asarray(up, float) / max(np.linalg.norm(up), 1e-12)
+    c, s = math.cos(yaw), math.sin(yaw)
+    zh = np.array([c * z[0] + s * z[1], -s * z[0] + c * z[1], z[2]])     # in the heading frame
+    roll = -math.asin(float(np.clip(zh[1], -1.0, 1.0)))
+    pitch = math.atan2(zh[0], zh[2])
+    cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
+    Rb = np.array([[c * cp, c * sp * sr - s * cr, c * sp * cr + s * sr],
+                   [s * cp, s * sp * sr + c * cr, s * sp * cr - c * sr],
+                   [-sp, cp * sr, cp * cr]])
+    return np.stack([-Rb[:, 1], -Rb[:, 2], Rb[:, 0]], axis=1)
+
+
 def camera_to_world(p_cam, state):
-    """Camera frame -> world. Uses the yaw only; roll and pitch are a few degrees."""
+    """Camera frame -> world, level camera (yaw only). The finder itself uses the
+    estimated tilt (TiltEstimate) instead."""
     p = np.asarray(p_cam, float)
     body = np.stack([p[..., 2], -p[..., 0], -p[..., 1]], axis=-1)        # FLU
     c, s = math.cos(state.yaw_rad), math.sin(state.yaw_rad)
@@ -385,6 +459,9 @@ class FinalRacer(Policy):
         self.yawc = YawController(kp=2.5, max_rate=YAW_RATE_MAX)           # P3 yaw controller
         self.hold_ctrl = PositionController(max_speed=0.3, max_climb=0.3)   # P2b PID, for hovering
         self.priors = self._make_priors()   # {window name: (centre, normal)}: the map, maybe jittered
+        # the camera rolls and pitches with the drone (the HITL and training render it so):
+        # back-project with TiltEstimate. False for a level camera (Wrapper.py's SimDrone)
+        self.camera_tilt = True
         self.reset()
 
     def reset(self):
@@ -420,6 +497,7 @@ class FinalRacer(Policy):
         self.missed_at = None       # where the last window's plane was crossed outside its opening
         self.n_missed = 0           # how often that happened
         self.p_last = None          # the position advance_legs() last saw
+        self.tilt = TiltEstimate()  # the camera's roll and pitch (TILT_W)
 
     @property
     def next_leg(self):
@@ -538,7 +616,11 @@ class FinalRacer(Policy):
         locked = e.hits >= HITS_LOCK
         # search box around the estimate: wide until the window is locked, then tight,
         # so the next board down the course is never picked up
-        return self.finder.find(depth_m, p, float(state.yaw_rad), e.c, e.n, rgb=rgb,
+        # the camera tilts with the drone: back-project with the estimated attitude
+        # (TiltEstimate), unless a sim that knows the true one set finder.camera_pose
+        cam_R = (self.tilt.camera_R(float(state.yaw_rad))
+                 if self.camera_tilt and self.finder.camera_pose is None else None)
+        return self.finder.find(depth_m, p, float(state.yaw_rad), e.c, e.n, rgb=rgb, cam_R=cam_R, cam_pos=p,
                                 gate_along=0.35 if locked else 0.6,
                                 gate_side=0.8 if locked else 1.0,
                                 gate_up=0.7 if locked else 0.9)
@@ -585,6 +667,10 @@ class FinalRacer(Policy):
             # median below, where a few bad looks cannot move the estimate
             accepted = np.dot(nd, e.n) >= math.cos(math.radians(40.0)) and \
                 jump <= (JUMP_LOCKED if e.hits >= HITS_LOCK and not whole else JUMP_UNLOCKED)
+            if not det.get("normal_ok", True):
+                # a partial view (perception.SEEN_FRAC): the plane was fitted on a thin
+                # strip of board. Its position counts, its direction does not
+                nd = e.n.copy()
         if not accepted:
             det["mask"] = None                                  # only accepted detections in the FPV
             det["corners"] = None
@@ -1054,6 +1140,7 @@ class FinalRacer(Policy):
         if self.K is None:
             h, w = obs.depth_m.shape
             self.K = camera_matrix(w, h)
+        self.tilt.update(state.velocity_ms, state.t_s)       # before perception
 
         leg = self.next_leg
         det = None
@@ -1196,6 +1283,7 @@ class FinalRacer(Policy):
             v_world[:2] *= V_CMD_MAX / h
         self.u_sent = (self.u_sent + [v_world.copy()])[-6:]
         yaw_rate = self.yaw_command(yaw, yaw_des, t)
+        self.tilt.command(v_world)
         self.t_prev = t
         state = state_meas
         ######## END TODO ########
@@ -1214,6 +1302,11 @@ def body_to_world(v_body, yaw_rad):
     v = np.asarray(v_body, float)
     c, s = math.cos(yaw_rad), math.sin(yaw_rad)
     return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]])
+
+
+FACE_TOL_DEG = 5.0          # RLRacer's take-off turn: done once the heading is this close ...
+FACE_TIMEOUT_S = 4.0        # ... or after this long, whatever the heading
+FACE_GAIN = 2.0             # yaw rate per rad of heading error, 1/s (capped at MAX_YAW_RATE)
 
 
 class RLRacer(FinalRacer):
@@ -1241,6 +1334,11 @@ class RLRacer(FinalRacer):
     goes back and flies it again. train_racer.py --eval flies the same code.
     The network sees the measured velocity (state.velocity_ms: the change in
     position over the last frame), as it did in training.
+    Before the network flies, the take-off turn (face_command): holding the start
+    position, the drone yaws to face LOOK_BEYOND_M past the first window, as every
+    training episode starts (+- START_YAW_JITTER_DEG). On the course the first
+    window is 27 deg off the start heading, at the edge of the view: turned to it,
+    the camera sees its whole opening, and perception has it before the run starts.
     """
 
     name = "p5_rl_racer"
@@ -1267,6 +1365,9 @@ class RLRacer(FinalRacer):
         if hasattr(self, "history"):        # FinalRacer.__init__ calls reset() before it exists
             self.history.reset()
             self.t_seen = None
+        self.facing = True                  # the take-off turn is still to do
+        self.face_t0 = None                 # ... started at this time, holding this position
+        self.face_hold = None
 
     def act(self, obs, state) -> Action:
         if self.K is None:
@@ -1277,6 +1378,7 @@ class RLRacer(FinalRacer):
         yaw, t = float(state.yaw_rad), float(state.t_s)
         self.history.observe(p, v, yaw, 1.0 / 15.0 if self.t_seen is None else t - self.t_seen)
         self.t_seen = t
+        self.tilt.update(v, t)                                  # before perception
 
         # 1. leg bookkeeping and mode, before perception (as in training)
         mode_was, leg_was = self.mode, self.leg
@@ -1298,12 +1400,15 @@ class RLRacer(FinalRacer):
             seen = self.locate(det, obs.depth_m, state) is not None
         self.finder.camera_pose = None
 
-        # 3. the scripted end of the race (fenced already), or the network and
-        # 4. the fence
-        out = self.last_leg_command(state)
+        # 3. the take-off turn, the scripted end of the race (fenced already), or
+        # the network and 4. the fence
+        out = self.face_command(state, p, yaw, t)
+        if out is None:
+            out = self.last_leg_command(state)
         if out is not None:
             v_world, yaw_rate = out
             self.t_prev = t
+            self.tilt.command(v_world)
             self.history.push([*(world_to_body(v_world, yaw) / self.ro.ACTION_SCALE),
                                yaw_rate / self.ro.MAX_YAW_RATE])
         else:
@@ -1319,6 +1424,7 @@ class RLRacer(FinalRacer):
             self.history.push(sent)
             self.target = self.estimate(self.leg).c.copy()
             self.note_command(v_world, yaw_rate, t)
+            self.tilt.command(v_world)
 
         if self.fpv is not None:
             self.fpv.add(obs.rgb, obs.depth_m,
@@ -1327,6 +1433,32 @@ class RLRacer(FinalRacer):
                          mode=self.mode)
         return Action("velocity", "body_flu", world_to_body(v_world, yaw),
                       yaw_rate_rad_s=self.yaw_out(yaw_rate, state))   # after the yaw-sign check
+
+
+    def face_command(self, state, p, yaw, t):
+        """The take-off turn: (world velocity, yaw rate) holding the start position and
+        yawing to face LOOK_BEYOND_M past the first window's estimate, or None once
+        done (heading within FACE_TOL_DEG, FACE_TIMEOUT_S over, or past the first leg).
+        The estimate is the map until perception has the window, then the detections."""
+        if not self.facing:
+            return None
+        if self.leg != 0 or self.next_leg is None:
+            self.facing = False
+            return None
+        if self.face_t0 is None:
+            self.face_t0, self.face_hold = t, p.copy()
+        e = self.estimate(self.leg)
+        look = e.c + self.ro.LOOK_BEYOND_M * e.n - p
+        if math.hypot(look[0], look[1]) < 0.2:
+            look = e.n
+        err = wrap_pi(math.atan2(look[1], look[0]) - yaw)
+        if abs(err) <= math.radians(FACE_TOL_DEG) or t - self.face_t0 >= FACE_TIMEOUT_S:
+            self.facing = False
+            self.log(state, "take-off turn done: %.0f deg off, %.1f s, %s detections of %s"
+                     % (math.degrees(err), t - self.face_t0, e.hits, self.next_leg.name))
+            return None
+        yaw_rate = float(np.clip(FACE_GAIN * err, -self.ro.MAX_YAW_RATE, self.ro.MAX_YAW_RATE))
+        return self.fence(self.velocity_to(self.face_hold, state), state), yaw_rate
 
 
 class HoverHere(Policy):

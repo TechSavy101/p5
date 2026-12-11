@@ -165,7 +165,14 @@ One detector for all nine legs, steps numbered as in the code:
 
 1–2. Back-project the depth image (subsampled to ~160 px wide) to world
    points using the drone's pose (camera model and conventions as in the
-   starter's helpers).
+   starter's helpers). The camera rolls and pitches with the drone, but the
+   runtime reports only the yaw, so `policy.TiltEstimate` estimates the roll and
+   pitch. A hover controller tilts its thrust along the acceleration it makes,
+   so the estimate comes from the last measured acceleration and the last two
+   velocity errors commanded. On randomized HoverPlant drones its error is
+   3.5° median and 6.9° p90; assuming a level camera gives 14.4° and 20.9°.
+   Without it, a 10° nose-down pitch puts a gate 0.85 m ahead about 13 cm too
+   high. Training renders the tilted camera too (`rl_race_env`).
 3. Keep points near the expected window (a box around the prior along its
    normal, sideways and in height; tighter once locked), above the floor.
 4. RANSAC a near-vertical plane (|n_z| < 0.3), refit by SVD: the board.

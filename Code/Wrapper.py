@@ -143,6 +143,10 @@ def fly(bundle, contract, renderer, policy, course, start_m, start_yaw_rad,
     """One race in the simulator. Returns the Runtime and a per-tick log."""
     tf = bundle.transform()
     drone = SimDrone(start_m, start_yaw_rad)
+    if hasattr(policy, "camera_tilt"):
+        # SimDrone's camera is level and its velocity jumps to each command: no tilt to
+        # estimate (policy.TiltEstimate would read the jumps as steep tilts)
+        policy.camera_tilt = False
     source = TransformedPoseSource(drone, tf)
     cfg = RuntimeConfig(hold_altitude_m=float(start_m[2]), contract=contract,
                         tick_budget_s=1e6,           # timing is reported, not enforced

@@ -17,6 +17,11 @@ recover from SEA-RAFT optical flow in P4. ApertureFinder.find() does:
        its holes included.
   6.   Holes = pixels inside the hull that see something well BEHIND the board
        plane, or nothing at all (4.0 m), or are very dark (P4's segment).
+  6b.  Not the space under the board: the windows stand on two poles in the
+       board's plane, so the hull reaches down them and the floor seen between
+       them looks like a hole too. A hole with no board under it (unless the
+       image frame cuts it there), with a flyable hole straight above it, or
+       whose top is far below the prior centre is dropped.
   7.   Distance transform of the holes: each pixel's distance to the nearest
        non-hole pixel. Its maximum in a hole is the centre of the hole's
        largest inscribed circle.
@@ -24,6 +29,10 @@ recover from SEA-RAFT optical flow in P4. ApertureFinder.find() does:
        the square opening of a racing window, the big hole of the unknown
        window (P4's furthest: the gap the drone fits). Under MIN_RADIUS_M:
        nothing to fly through.
+  8b.  Enough of the hole in view: one the image frame cuts must still show
+       SEEN_MIN of its square, and one cut along both axes (a corner) is no
+       detection. Under SEEN_FRAC it is a partial view: the plane fitted on the
+       thin strip of board left is poor, so its normal is flagged as unusable.
   9.   The circle centre's pixel ray meets the board plane at the opening's
        centre in the world; the plane's normal is the direction to fly through.
 
@@ -33,7 +42,9 @@ never saw.
 
 Conventions (the starter's): camera frame x right, y down, z forward; world
 z up; pixel (i, j) covers [i, i + 1) x [j, j + 1), so its centre is
-(i + 0.5, j + 0.5); depth is metres along the camera axis; the camera is level
+(i + 0.5, j + 0.5); depth is metres along the camera axis. find() takes the
+camera's full pose (cam_R, cam_pos): the racer passes its estimate of the
+drone's roll and pitch (policy.TiltEstimate). Without it the camera is level
 (yaw only), as in the starter's camera_to_world().
 """
 import math
@@ -57,6 +68,14 @@ CLIP_MAX = 0.03                         # a hole edge cut by the image frame ove
 RECT_FILL = 0.88                        # a cut hole filling at least this much of its bounding box
                                         # is a rectangle (racing opening: >= 0.92 cut, in the sim; the
                                         # unknown window's hole: <= 0.84): only then is the uncut axis kept
+SEEN_MIN = 0.40                         # a hole the frame cuts along one axis must show at least this
+                                        # much of its square: visible extent along the cut axis over the
+                                        # extent along the uncut one (metres on the board). Both axes cut
+                                        # (a corner of the opening): no detection. The unknown window,
+                                        # irregular and wider than tall, is refused whenever it is cut anyway
+SEEN_FRAC = 0.65                        # ... and under this much it is a partial view: a strip of the
+                                        # opening, on a thin strip of board, whose plane is poor (7 deg off
+                                        # in HITL test_2): its position is used, its normal is not
 CROP_FRAC = 0.15                        # clip test: crop this much more of the hole on the cut side
 CROP_TOL_M = 0.02                       # ... and an axis whose centroid then moves more than this
                                         # (at the board) is not trusted either
@@ -64,6 +83,15 @@ CROP_TOL_M = 0.02                       # ... and an axis whose centroid then mo
 
 HULL_CUT = 0.03                         # a hole meeting the hull's edge over more than this fraction of
                                         # its bounding box's perimeter was cut by the hull, not the board
+
+# The space under a board (step 6b). The real windows stand on two poles: they lie in
+# the board's plane, so the hull runs down them and the floor seen between them is a
+# "hole" under the plate, often with a bigger inscribed circle than the opening.
+BELOW_M = 0.30                          # an opening has board within this far below it (its bottom bar)
+BELOW_MIN_PX = 4                        # ... at least this many board pixels in its middle band
+UNDER_PRIOR_M = 0.36                    # a hole whose top is this far below the prior centre or more
+                                        # is under the board (racing window: opening bottom 0.235 m
+                                        # below the centre, the gap between the poles 0.455 m)
 
 
 # --------------------------------------------------------------------------- #
@@ -86,6 +114,17 @@ def cam_to_world_rot(yaw):
     left = np.array([-s, c, 0.0])
     up = np.array([0.0, 0.0, 1.0])
     return np.stack([-left, -up, fwd], axis=1)
+
+
+def roll_aligned(x, y, R):
+    """Image points (x right, y down) turned by the camera's roll (R: camera ->
+    world), so that world up points straight up the image: a board's edges are
+    then (near) aligned with the axes. Level camera: unchanged. Returns (x', y')."""
+    up = np.asarray(R, float).T @ np.array([0.0, 0.0, 1.0])  # world up, camera frame
+    phi = math.atan2(up[0], -up[1])                           # its image direction (0: straight up)
+    c, s = math.cos(phi), math.sin(phi)
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    return c * x + s * y, -s * x + c * y
 
 
 # --------------------------------------------------------------------------- #
@@ -142,7 +181,11 @@ class ApertureFinder:
         centre and hole centroid), "normal" (unit, along the flight),
         "radius_m" (inscribed circle), "range_m" (camera depth of the centre),
         "clip" (fraction of the hole's top, bottom, left, right edges cut by the
-        image frame), "touches_edge", "n_holes", "inliers", and for the FPV
+        image frame), "seen" (how much of the hole is in view, see
+        _seen_frac; under SEEN_MIN there is no detection), "normal_ok"
+        (seen >= SEEN_FRAC: the plane is fitted on enough board to steer by;
+        otherwise use the position only), "touches_edge",
+        "n_holes", "inliers", and for the FPV
         video "mask" (H, W) and "corners" (the circle as pixel points).
         """
         # ---- 1-2. depth -> world points ------------------------------------------
@@ -266,7 +309,7 @@ class ApertureFinder:
         # ---- 7-8. the biggest inscribed circle, in metres -----------------------------
         dt = imgops.distance(holes)                             # px to the nearest non-hole pixel
         f_sub = K[0, 0] / s                                     # focal length at this scale
-        best = None
+        cands = []
         for k in range(1, nh + 1):
             m = hl == k
             if m.sum() < 6:
@@ -276,8 +319,14 @@ class ApertureFinder:
             vy, ux = divmod(j, w)
             r_px = float(dk[vy, ux])
             r_m = r_px * float(t_plane[vy, ux]) / f_sub         # pixels -> metres at the board
-            if best is None or r_m > best[0]:
-                best = (r_m, vy, ux, k, r_px)
+            cands.append((r_m, vy, ux, k, r_px))
+
+        # ---- 6b. not the space under the board -----------------------------------------
+        under = self._under_board(cands, hl, board, through, ok_plane, p0, t_plane, ray_w, pn, c[2])
+        best = None
+        for cd in cands:
+            if cd[3] not in under and (best is None or cd[0] > best[0]):
+                best = cd
         if best is None:
             return None
         r_m, vy, ux, k, r_px = best
@@ -334,6 +383,9 @@ class ApertureFinder:
         bw, bh = float(xs.max() - xs.min() + 1), float(ys.max() - ys.min() + 1)
         clip = (mask[0].sum() / bw, mask[-1].sum() / bw,        # top, bottom
                 mask[:, 0].sum() / bh, mask[:, -1].sum() / bh)  # left, right
+        seen = self._seen_frac(mask, clip, ok_plane, p0, t_plane, ray_w, pn)
+        if seen < SEEN_MIN:
+            return None                                         # a thin strip or a corner of the opening
         trust, axes = self._clip_trust(mask, clip, ys, xs, cy, cx, float(t_plane[vy, ux]) / f_sub,
                                        p0, R, K, s, pn, pd, centroid_w)
 
@@ -346,12 +398,105 @@ class ApertureFinder:
                          vy * s + 0.5 * s + r_px * s * np.sin(ang)], 1)
         pts_draw = np.vstack([circ, [[u_full, v_full]]])        # 16 circle points + the centre
         # intermediate masks, kept for figures / debugging (references only, no copies)
-        self.last = {"cand": cand, "board": board, "hull": hull, "holes": holes,
+        self.last = {"cand": cand, "board": board, "hull": hull, "holes": holes, "under": under,
                      "dist": dt, "chosen": mask, "step": s, "circle": (ux, vy, r_px)}
         return {"centre": centre_w, "centroid": centroid_w, "normal": pn, "radius_m": r_m, "range_m": float(t),
-                "touches_edge": touches, "clip": clip, "trust": trust, "axes": axes,
+                "touches_edge": touches, "clip": clip, "trust": trust, "axes": axes, "seen": seen,
+                "normal_ok": seen >= SEEN_FRAC,
                 "n_holes": int(nh), "inliers": int(best_cnt),
                 "mask": mask_full, "corners": pts_draw}
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _under_board(cands, hl, board, through, ok_plane, p0, t_plane, ray_w, pn, prior_z):
+        """Labels of the holes that are the space under the board, not an opening.
+
+        The windows stand on poles in the board's own plane, so the board's hull
+        reaches down them, and the floor seen between them (behind the plane)
+        looks like a hole under the plate. Every pixel is put on the board plane
+        (along-board coordinate b, height z) and a hole is rejected when
+          * open below: no board under the middle of its bottom within BELOW_M
+            (an opening has the plate's bottom bar there), unless the image frame
+            cuts it off at the bottom, where the bar may just be out of view.
+            The cut is judged on everything seen through the board connected to
+            the hole: a board corner out of the image cuts the hole with the
+            hull's edge (see step 8), and what is seen through it then runs on to
+            the frame; between the poles it ends where the floor meets the plane;
+          * another flyable hole sits straight above it (the opening, with the
+            bar between them);
+          * its top is UNDER_PRIOR_M or more below the prior centre: what is left
+            when the image frame cuts the gap off at the bottom and the opening
+            above is out of view.
+        """
+        if not cands:
+            return set()
+        Xp = p0 + np.where(ok_plane, t_plane, 0.0)[..., None] * ray_w   # each pixel's ray on the plane
+        side = np.cross([0.0, 0.0, 1.0], pn)
+        side /= max(np.linalg.norm(side), 1e-9)                         # along the board, horizontal
+        bq, zq = Xp @ side, Xp[..., 2]
+        h, w = hl.shape
+        edge = np.zeros((h, w), bool)
+        edge[0] = edge[-1] = True
+        edge[:, 0] = edge[:, -1] = True
+        info = {}
+        for r_m, _, _, k, _ in cands:
+            m = (hl == k) & ok_plane
+            if m.sum() < 6:
+                continue
+            bm, zm = bq[m], zq[m]
+            b_lo, b_hi = np.quantile(bm, [0.25, 0.75])
+            info[k] = (r_m, b_lo, b_hi, float(zm.min()), float(zm.max()), bm, zm, m)
+        under = set()
+        tl = None
+        for k, (r_m, b_lo, b_hi, z_bot, z_top, bm, zm, m) in info.items():
+            if z_top < prior_z - UNDER_PRIOR_M:
+                under.add(k)
+                continue
+            band = ok_plane & (bq >= b_lo) & (bq <= b_hi)
+            below = int((board & band & (zq < z_bot + 0.02) & (zq > z_bot - BELOW_M)).sum())
+            if below < BELOW_MIN_PX:
+                if tl is None:
+                    _, tl = imgops.label(imgops.open_mask(through, 1))
+                ids = np.bincount(tl[m], minlength=2)
+                ids[0] = 0
+                mx = m | (tl == int(np.argmax(ids))) if ids.any() else m
+                mx &= ok_plane
+                zx = zq[mx]
+                low = zx <= zx.min() + 0.2 * (zx.max() - zx.min()) + 0.02   # its bottom part
+                if not edge[mx][low].any():
+                    under.add(k)
+                    continue
+            for j, (r_j, _, _, _, _, bm_j, zm_j, _) in info.items():
+                if j == k or r_j < MIN_RADIUS_M:
+                    continue
+                over = (bm_j >= b_lo) & (bm_j <= b_hi)
+                if over.sum() >= 3 and zm_j[over].min() > z_top - 0.02:
+                    under.add(k)                                    # the opening is above it
+                    break
+        return under
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _seen_frac(mask, clip, ok_plane, p0, t_plane, ray_w, pn):
+        """How much of a hole the image frame leaves in view, as a fraction of a
+        square: 1 when no side is cut (by more than CLIP_MAX), 0 when both image
+        axes are (only a corner of the opening is in view), otherwise the hole's
+        extent along the cut axis over its extent along the uncut one, in metres
+        on the board plane (horizontal along the board, and height): a racing
+        opening is square, so this is the share of its width (or height) seen."""
+        top, bottom, left, right = (c > CLIP_MAX for c in clip)
+        cut_u, cut_v = left or right, top or bottom
+        if not (cut_u or cut_v):
+            return 1.0
+        if cut_u and cut_v:
+            return 0.0
+        m = mask & ok_plane
+        X = p0 + t_plane[m][:, None] * ray_w[m]                 # the hole's pixels on the plane
+        side = np.cross([0.0, 0.0, 1.0], pn)
+        side /= max(np.linalg.norm(side), 1e-9)
+        ext_b, ext_z = float(np.ptp(X @ side)), float(np.ptp(X[:, 2]))
+        cut_ext, other = (ext_b, ext_z) if cut_u else (ext_z, ext_b)
+        return min(1.0, cut_ext / max(other, 1e-9))
 
     # ------------------------------------------------------------------ #
     @staticmethod
@@ -377,7 +522,11 @@ class ApertureFinder:
         cut_v, cut_u = top or bottom, left or right
         u_ok, v_ok = not cut_u, not cut_v
         if cut_u or cut_v:
-            fill = len(ys) / float((ys.max() - ys.min() + 1) * (xs.max() - xs.min() + 1))
+            # fill of the bounding box aligned with the board, not the image: a rolled
+            # camera turns the opening in the image, and a turned square fills only
+            # ~cos/(1 + sin) of an upright box. Turn the pixels back by the roll
+            # (the image direction of world up, at the image centre)
+            fill = len(ys) / float(np.prod([np.ptp(a) + 1 for a in roll_aligned(xs, ys, R)]))
             if fill < RECT_FILL:
                 u_ok = v_ok = False
 
