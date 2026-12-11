@@ -408,6 +408,9 @@ class FinalRacer(Policy):
         self.hold = None            # where to hover while braking / done
         self.scan_t0 = None         # when the yaw sweep (search fallback) started
         self.yaw_rate_prev = 0.0    # last yaw-rate command, for the yaw-acceleration limit
+        self.facing = False         # the take-off turn (face_command) is to do: RLRacer's runs,
+        self.face_t0 = None         # RaceVecEnv(takeoff_turn); started at this time, holding
+        self.face_hold = None       # this position
         self.t_prev = None          # time of the last act() call
         self.z_target = None        # our copy of the runtime's height target (see fence())
         self.shaper = SpeedShaper(a_max=A_MAX, a_lat=A_LAT, vz_max=VZ_MAX, j_max=J_MAX)
@@ -784,7 +787,36 @@ class FinalRacer(Policy):
             self.shaper.v_prev = v.copy()
         return v
 
+    def face_command(self, state, p, yaw, t):
+        """The take-off turn: (world velocity, yaw rate) holding the start position and
+        yawing to face LOOK_BEYOND_M past the first window's estimate, or None once
+        done (heading within FACE_TOL_DEG, FACE_TIMEOUT_S over, or past the first leg).
+        The estimate is the map until perception has the window, then the detections.
+        RLRacer turns on every run; RaceVecEnv(takeoff_turn=True) flies the same turn in
+        training. Set self.facing to start one (reset() clears it)."""
+        import race_obs
+        if not self.facing:
+            return None
+        if self.leg != 0 or self.next_leg is None:
+            self.facing = False
+            return None
+        if self.face_t0 is None:
+            self.face_t0, self.face_hold = t, p.copy()
+        e = self.estimate(self.leg)
+        look = e.c + race_obs.LOOK_BEYOND_M * e.n - p
+        if math.hypot(look[0], look[1]) < 0.2:
+            look = e.n
+        err = wrap_pi(math.atan2(look[1], look[0]) - yaw)
+        if abs(err) <= math.radians(FACE_TOL_DEG) or t - self.face_t0 >= FACE_TIMEOUT_S:
+            self.facing = False
+            self.log(state, "take-off turn done: %.0f deg off, %.1f s, %s detections of %s"
+                     % (math.degrees(err), t - self.face_t0, e.hits, self.next_leg.name))
+            return None
+        yaw_rate = float(np.clip(FACE_GAIN * err, -race_obs.MAX_YAW_RATE, race_obs.MAX_YAW_RATE))
+        return self.fence(self.velocity_to(self.face_hold, state), state), yaw_rate
+
     # -- after the network (ours): the last window's check and the finish leg -----
+
     def missed_last_window(self, e, p):
         """advance_legs() found p past leg self.leg's plane (estimate e). True if that leg
         is the last window and the plane was crossed outside its opening, so it must be
@@ -1084,9 +1116,7 @@ class RLRacer(FinalRacer):
         if hasattr(self, "history"):        # FinalRacer.__init__ calls reset() before it exists
             self.history.reset()
             self.t_seen = None
-        self.facing = True                  # the take-off turn is still to do
-        self.face_t0 = None                 # ... started at this time, holding this position
-        self.face_hold = None
+        self.facing = True                  # the take-off turn is still to do (face_command)
 
     def act(self, obs, state) -> Action:
         if self.K is None:
@@ -1151,32 +1181,6 @@ class RLRacer(FinalRacer):
                          mode=self.mode)
         return Action("velocity", "body_flu", world_to_body(v_world, yaw),
                       yaw_rate_rad_s=float(yaw_rate))
-
-
-    def face_command(self, state, p, yaw, t):
-        """The take-off turn: (world velocity, yaw rate) holding the start position and
-        yawing to face LOOK_BEYOND_M past the first window's estimate, or None once
-        done (heading within FACE_TOL_DEG, FACE_TIMEOUT_S over, or past the first leg).
-        The estimate is the map until perception has the window, then the detections."""
-        if not self.facing:
-            return None
-        if self.leg != 0 or self.next_leg is None:
-            self.facing = False
-            return None
-        if self.face_t0 is None:
-            self.face_t0, self.face_hold = t, p.copy()
-        e = self.estimate(self.leg)
-        look = e.c + self.ro.LOOK_BEYOND_M * e.n - p
-        if math.hypot(look[0], look[1]) < 0.2:
-            look = e.n
-        err = wrap_pi(math.atan2(look[1], look[0]) - yaw)
-        if abs(err) <= math.radians(FACE_TOL_DEG) or t - self.face_t0 >= FACE_TIMEOUT_S:
-            self.facing = False
-            self.log(state, "take-off turn done: %.0f deg off, %.1f s, %s detections of %s"
-                     % (math.degrees(err), t - self.face_t0, e.hits, self.next_leg.name))
-            return None
-        yaw_rate = float(np.clip(FACE_GAIN * err, -self.ro.MAX_YAW_RATE, self.ro.MAX_YAW_RATE))
-        return self.fence(self.velocity_to(self.face_hold, state), state), yaw_rate
 
 
 class HoverHere(Policy):

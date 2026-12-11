@@ -37,6 +37,10 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 # Arguments given to sbatch ("$@") come last and override any of these.
 REWARD="--score_weight 5 --noise --worlds 64 --steps 30000000 --rollout 128 --gate_bonus 50 --progress_weight 200 --crash_penalty -300 --miss_penalty -30 --finish_bonus 1000 --finish_bonus_min 300 --step_penalty -.05 --close_call_penalty -2.0 --crash_clearance 0.06 --align_weight 0 --look_penalty -10 --info_weight 200 --shift 0.3 --yaw 20 --accel_penalty -0.01 --action_rate_penalty -0.2 --stall_s 3 --stall_min_m 0.3 --stall_penalty -300 --slow_penalty -.75 --timeout_as_failure --blind_penalty -100 --blind_forfeit --unseen_penalty -5 --unseen_range 1.5"
 STARTS=""
+# The take-off turn RLRacer flies before the network (hold the start, yaw to face the
+# first window): TAKEOFF_TURN=1 sbatch sim_run.sbatch turns it on in training too.
+TAKEOFF=""
+[ "${TAKEOFF_TURN:-0}" = 1 ] && TAKEOFF="--takeoff_turn"
 # Exploration noise: std 0.37 (log -1.0) falling to 0.20 (log -1.6) over the run,
 # scheduled rather than learned (the learned std only fell 0.61 -> 0.49 in 5M steps).
 NOISE=""
@@ -45,6 +49,8 @@ NOISE=""
 # 0 -> full (learn to pass the gates first, then fly smoothly), the crash penalty -50 -> -300.
 # best.pkl is then chosen by race points, not return. The close-call penalty goes 0 -> full,
 # and so does the slow penalty (hovering is not charged while the drone learns to fly safely).
+# The speed penalties (slow, accel, action rate: --ramp_after_curriculum) stay at 0 until
+# the curriculum reaches full difficulty, then ramp to full over the steps left.
 # Curriculum: the courses start with the windows on one straight line, close together, and
 # spread out to the real layout and its full --shift and --yaw, one of 20 stages each time
 # 85% of the drones have flown the whole course (--curriculum_pass). Half the courses
@@ -57,7 +63,7 @@ NOISE=""
 # facing term, --align_weight 0). It only pays once a window is in view, so --look_penalty
 # charges up to 2 a frame the next window goes undetected because the camera
 # points to its side or the drone flies too far above or below it.
-SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --slow_penalty_start 0 --curriculum_start 0 --curriculum_stages 20 --curriculum_pass 0.85 --mirror_prob 0.5"
+SCHEDULE="--accel_penalty_start 0 --action_rate_penalty_start 0 --crash_penalty_start -50 --close_call_penalty_start 0 --slow_penalty_start 0 --ramp_after_curriculum --curriculum_start 0 --curriculum_stages 20 --curriculum_pass 0.85 --mirror_prob 0.5"
 echo "reward: $REWARD"
 echo "schedule: $SCHEDULE"
 echo "noise: $NOISE"
@@ -72,7 +78,7 @@ echo "dynamics: $DYNAMICS"
 OUT="runs/$RUN"
 mkdir -p "$OUT"
 set +e
-"$PY" Code/train_racer.py $REWARD $SCHEDULE $STARTS $NOISE $DYNAMICS --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
+"$PY" Code/train_racer.py $REWARD $SCHEDULE $STARTS $TAKEOFF $NOISE $DYNAMICS --run "$RUN" "$@" 2>&1 | tee "$OUT/train_log.txt"
 STATUS=${PIPESTATUS[0]}
 set -e
 

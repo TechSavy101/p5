@@ -517,7 +517,7 @@ class RaceVecEnv:
                  random_start: bool = False, random_start_prob: float = 1.0,
                  random_start_focus: float = 0.0,
                  noise: LayoutNoise = LayoutNoise(), dynamics: Optional[DynamicsConfig] = None,
-                 state_noise: Optional[StateNoise] = None):
+                 state_noise: Optional[StateNoise] = None, takeoff_turn: bool = False):
         """images: what perception is handed.
              "mjx"    depth from MJX ray casting against the MuJoCo boards, depth_width
                       wide; no RGB (crazyflow_env.render_depth_all).
@@ -542,6 +542,13 @@ class RaceVecEnv:
             one of them drawn uniformly; the rest are drawn over the whole path.
         state_noise: the pose the policy and perception are told is the truth plus this
             (StateNoise: Vicon's noise); None: the exact pose.
+        takeoff_turn: an episode from the layout's start first flies RLRacer's take-off
+            turn (FinalRacer.face_command: hold the start, yaw to face LOOK_BEYOND_M past
+            the first window's estimate, perception running), then the network flies. The
+            turn's frames are steps like any other (time, reward), but the action passed
+            in is replaced by the turn's: info["scripted"] marks those worlds, and
+            train_racer leaves them out of the policy loss. Random starts already face
+            their window and do not turn.
         """
         if images not in ("mjx", "splat", "noise"):
             raise ValueError("images %r: mjx, splat or noise" % images)
@@ -616,6 +623,7 @@ class RaceVecEnv:
             from splat_worlds import SplatWorlds
             self.splat = SplatWorlds(self.env, backend=splat_backend, contract=contract)
         self.render_s = 0.0                         # time spent making images, for logs
+        self.takeoff_turn = bool(takeoff_turn)
 
     def set_dynamics(self, dynamics: Optional[DynamicsConfig]):
         """The drones drawn from the next reset on; those in flight keep theirs."""
@@ -825,6 +833,7 @@ class RaceVecEnv:
                 for name, (c, n) in self.map_priors[w].items()}
             self.racers[w].reset()
             k = starts[w][2] if w in starts else 0
+            self.racers[w].facing = self.takeoff_turn and k == 0     # the take-off turn first
             # a random start: the legs before it count as flown, for the course
             # (only its next gate is armed), the racer (the leg it looks for) and the points
             self.courses[w].next_index = k
@@ -1235,6 +1244,22 @@ class RaceVecEnv:
         p0, v0, yaw0 = self._states()
         pm0, ym0 = self.p_meas.copy(), self.yaw_meas.copy()     # what the runtime was told
 
+        # 0. the take-off turn (takeoff_turn): its command replaces the action, as RLRacer's
+        # does, scaled back to an action, so the history the network sees is what was sent
+        scripted = np.zeros(self.n, bool)
+        for w in range(self.n):
+            r = self.racers[w]
+            if not r.facing:
+                continue
+            out = r.face_command(self._policy_state(w, pm0, self.vel, ym0), pm0[w], ym0[w], float(self.t[w]))
+            if out is None:
+                continue
+            v_world, yaw_rate = out
+            a[w, :3] = racer_mod.world_to_body(v_world, ym0[w]) / race_obs.ACTION_SCALE
+            a[w, 3] = yaw_rate / race_obs.MAX_YAW_RATE
+            a[w] = np.clip(a[w], -1.0, 1.0)
+            scripted[w] = True
+
         # 1. the command Wrapper.py would send for this action, from each drone's own pose
         # (as Vicon reports it: the runtime turns the body command by the measured yaw)
         cmds = [self.commanders[w].command(a[w], ym0[w]) for w in range(self.n)]
@@ -1260,6 +1285,9 @@ class RaceVecEnv:
 
         self.history.observe(pm, v, ym, self.dt)
 
+        # a turn holds still on purpose: not a stall
+        self.best_t[scripted] = self.t[scripted]
+
         # 3. crashes and scoring
         gaps = self._gaps(p0, p)                        # left to the crash boundary, over the frame
         touched = gaps < 0.0                            # Wrapper.py's virtual collision
@@ -1271,6 +1299,7 @@ class RaceVecEnv:
         T["step"][:] = rc.step_penalty
         complete = np.zeros(self.n, bool)
         info: Dict[str, np.ndarray] = {"gates": np.zeros(self.n, int),
+                                       "scripted": scripted,    # the take-off turn flew, not the action
                                        "start_gate": self.start_gate.copy(),
                                        "start_points": self.start_pts.copy()}
         for w in range(self.n):

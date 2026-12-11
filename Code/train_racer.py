@@ -117,7 +117,12 @@ class PPOConfig:
     align_weight_start: Optional[float] = None
     close_call_penalty_start: Optional[float] = None
     slow_penalty_start: Optional[float] = None
+    step_penalty_start: Optional[float] = None
+    finish_bonus_start: Optional[float] = None
     reward_ramp_steps: int = 0              # 0: total_steps
+    # these scheduled terms hold their start value until the curriculum reaches full difficulty,
+    # then ramp to their value over reward_ramp_steps (0: the steps left); empty: all ramp from step 0
+    ramp_after_curriculum: Sequence[str] = ()
     # curriculum: the course's difficulty, 0 (the windows on one straight line, close together,
     # never moved) to 1 (the training map, PerturbConfig's full randomness). It starts at
     # curriculum_start and goes up one of curriculum_stages equal stages after an update by which
@@ -159,6 +164,7 @@ class PPOConfig:
     random_start_decay_steps: int = 0  # ... falling linearly from random_start_prob to random_start_min_prob over this many env steps (0: constant)
     random_start_min_prob: float = 0.0  # ... the floor the decay stops at
     random_start_focus: float = 0.0     # ... the fraction of random starts before the window, the turnaround and the first gate back
+    takeoff_turn: bool = False      # episodes from the layout's start begin with RLRacer's take-off turn (RaceVecEnv)
 
     @classmethod
     def from_saved(cls, saved: dict, **changes):
@@ -262,14 +268,20 @@ class PPO:
                 log_std = jax.lax.stop_gradient(log_std)
             logp = gauss_logp(b["act"], mu, log_std)
             ratio = jnp.exp(logp - b["logp"])
-            adv = (b["adv"] - b["adv"].mean()) / (b["adv"].std() + 1e-8)
-            pg = -jnp.minimum(ratio * adv, jnp.clip(ratio, 1 - c.clip, 1 + c.clip) * adv).mean()
+            # the policy loss counts only the frames the network flew (live: not the
+            # take-off turn's, whose action was replaced); the value loss counts every frame
+            m = b["live"]
+            n = jnp.maximum(m.sum(), 1.0)
+            mean = (b["adv"] * m).sum() / n
+            std = jnp.sqrt((((b["adv"] - mean) ** 2) * m).sum() / n)
+            adv = (b["adv"] - mean) / (std + 1e-8)
+            pg = -(jnp.minimum(ratio * adv, jnp.clip(ratio, 1 - c.clip, 1 + c.clip) * adv) * m).sum() / n
             vl = 0.5 * ((v - b["ret"]) ** 2).mean()
             ent = jnp.sum(log_std + 0.5 * math.log(2 * math.pi * math.e))
             loss = pg + c.vf_coef * vl - c.ent_coef * ent
             return loss, {"pg": pg, "vf": vl, "ent": ent,
-                          "kl": ((ratio - 1) - jnp.log(ratio)).mean(),
-                          "clipfrac": (jnp.abs(ratio - 1) > c.clip).mean()}
+                          "kl": (((ratio - 1) - jnp.log(ratio)) * m).sum() / n,
+                          "clipfrac": ((jnp.abs(ratio - 1) > c.clip) * m).sum() / n}
 
         @jax.jit
         def update(params, opt, b):
@@ -323,7 +335,8 @@ class PPO:
     # -- learning --------------------------------------------------------------
     def learn(self, buf):
         """buf: obs (T, N, D) and priv (T, N, PRIV_DIM) normalised, act, logp, val, rew,
-        done (T, N), last_val (N)."""
+        done (T, N), last_val (N); live (T, N), optional: 0 where the action was not
+        flown (the take-off turn), left out of the policy loss."""
         c = self.cfg
         T, N = buf["rew"].shape
         adv = np.zeros((T, N), np.float32)
@@ -337,7 +350,8 @@ class PPO:
         ret = adv + buf["val"]
         flat = {"obs": buf["obs"].reshape(T * N, -1), "priv": buf["priv"].reshape(T * N, -1),
                 "act": buf["act"].reshape(T * N, -1),
-                "logp": buf["logp"].reshape(-1), "adv": adv.reshape(-1), "ret": ret.reshape(-1)}
+                "logp": buf["logp"].reshape(-1), "adv": adv.reshape(-1), "ret": ret.reshape(-1),
+                "live": (buf["live"] if "live" in buf else np.ones((T, N), np.float32)).reshape(-1)}
         idx = np.arange(T * N)
         mb = (T * N) // c.minibatches
         stats = []
@@ -357,7 +371,7 @@ def make_env(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, seed=
                       reward=reward, max_time_s=cfg.max_time_s, depth_width=cfg.depth_width,
                       images=cfg.images, splat_backend=cfg.splat_backend,
                       random_start=cfg.random_start, random_start_prob=cfg.random_start_prob,
-                      random_start_focus=cfg.random_start_focus,
+                      random_start_focus=cfg.random_start_focus, takeoff_turn=cfg.takeoff_turn,
                       dynamics=DynamicsConfig.make(cfg.dynamics, ideal_prob=cfg.dyn_ideal_prob,
                                                    delay_s=(0.0, cfg.dyn_delay_frames / 15.0),
                                                    spike_prob=(0.0, cfg.dyn_spike_prob),
@@ -391,7 +405,9 @@ def set_log_std(agent: "PPO", value: float):
 
 
 SCHEDULED_TERMS = ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight", "close_call_penalty",
-                   "slow_penalty")
+                   "slow_penalty", "step_penalty", "finish_bonus")
+# --ramp_after_curriculum with no terms named: the penalties on how the drone flies (speed, jerk)
+SPEED_TERMS = ("slow_penalty", "accel_penalty", "action_rate_penalty")
 
 
 def reward_schedule(cfg: PPOConfig) -> dict:
@@ -401,18 +417,27 @@ def reward_schedule(cfg: PPOConfig) -> dict:
 
 
 def scheduled_reward(cfg: PPOConfig, final: RewardConfig, steps: int,
-                     stage_progress: float = 0.0) -> RewardConfig:
+                     stage_progress: float = 0.0, full_at: Optional[int] = 0) -> RewardConfig:
     """The reward after `steps` env steps: each scheduled term linear from its start value
     to its value in `final` over cfg.reward_ramp_steps (cfg.total_steps when 0), then held;
     every other term as in `final`. With cfg.crash_within_curriculum, crash_penalty ignores
-    steps: it is linear in `stage_progress` (Curriculum.progress)."""
+    steps: it is linear in `stage_progress` (Curriculum.progress). The terms in
+    cfg.ramp_after_curriculum hold their start value until full_at, the env step the
+    curriculum reached full difficulty (None: not yet), then ramp over cfg.reward_ramp_steps
+    (when 0: the steps left after full_at)."""
     sched = reward_schedule(cfg)
     if not sched:
         print(f"Returning final state for config-> {final}")
         return final
     span = cfg.reward_ramp_steps if cfg.reward_ramp_steps > 0 else cfg.total_steps
     f_steps = min(1.0, steps / max(span, 1))
-    f = {k: stage_progress if k == "crash_penalty" and cfg.crash_within_curriculum else f_steps for k in sched}
+    if full_at is None:
+        f_late = 0.0
+    else:
+        late_span = cfg.reward_ramp_steps if cfg.reward_ramp_steps > 0 else cfg.total_steps - full_at
+        f_late = min(1.0, max(0.0, (steps - full_at) / max(late_span, 1)))
+    f = {k: (stage_progress if k == "crash_penalty" and cfg.crash_within_curriculum
+             else f_late if k in cfg.ramp_after_curriculum else f_steps) for k in sched}
     return dc_replace(final, **{k: v0 + f[k] * (getattr(final, k) - v0) for k, v0 in sched.items()})
 
 
@@ -470,7 +495,11 @@ def random_start_prob(cfg: PPOConfig, steps: int) -> float:
     return lo + (cfg.random_start_prob - lo) * max(0.0, 1.0 - steps / cfg.random_start_decay_steps)
 
 
-def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir: str, resume=None):
+def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir: str, resume=None,
+          init_from=None, meta=None):
+    """resume: carry a run on (its steps, optimiser and curriculum). init_from: a new run
+    (steps from 0, a fresh optimiser) whose network and observation normalisers start as
+    that checkpoint's: a finetune. meta: saved in every checkpoint (main(): the run's flags)."""
     os.makedirs(run_dir, exist_ok=True)
     agent = PPO(cfg)
     done_steps = 0
@@ -478,12 +507,24 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
         d = agent.load(resume)
         done_steps = int(d.get("steps", 0))
         print("resumed %s at %d steps" % (resume, done_steps))
+    elif init_from:
+        d0 = agent.load(init_from)
+        agent.opt = agent.tx.init(agent.params)     # a new objective: Adam's moments start over
+        print("finetuning %s (%s steps, difficulty %s): fresh optimiser, lr %g"
+              % (init_from, d0.get("steps", "?"), d0.get("difficulty", "?"), cfg.lr))
     cur = None
     if cfg.curriculum_start is not None:            # resumed: carry on where a curriculum run was
         cur = Curriculum(cfg, d.get("difficulty") if resume else None)
     env = make_env(cfg, perturb, reward)            # built for the full difficulty ...
     if cur:
         env.set_perturb(course_at(perturb, cur.difficulty))     # ... its first courses are this hard
+    # the env step the courses reached full difficulty (ramp_after_curriculum's terms ramp from
+    # it): 0 without a curriculum, None while it is still below 1
+    full_at = 0 if cur is None or cur.difficulty >= 1.0 else None
+    if resume and cur is not None and d.get("full_at") is not None:
+        full_at = int(d["full_at"])
+    elif resume and cur is not None and full_at == 0:
+        full_at = done_steps                        # an older checkpoint already at 1: ramp from here
     dyn_full = env.plant.dynamics                   # the drones' full ranges (None: nominal)
     grow_dyn = bool(cur and cfg.dyn_curriculum and dyn_full is not None)
     if grow_dyn:
@@ -543,10 +584,10 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             if cfg.final_log_std is not None:           # the exploration noise for this rollout
                 set_log_std(agent, scheduled_log_std(cfg, done_steps))
             if sched:                                   # this rollout's reward weights
-                env.rcfg = scheduled_reward(cfg, reward, done_steps, cur.progress if cur else 0.0)
+                env.rcfg = scheduled_reward(cfg, reward, done_steps, cur.progress if cur else 0.0, full_at)
             buf = {k: np.zeros((T, N) + s, np.float32) for k, s in
                    (("obs", (OBS_DIM,)), ("priv", (PRIV_DIM,)), ("act", (ACT_DIM,)), ("logp", ()), ("val", ()),
-                    ("rew", ()), ("done", ()))}
+                    ("rew", ()), ("done", ()), ("live", ()))}
             n_ep = 0
             for t in range(T):
                 a, logp, v = agent.act(obs, priv)
@@ -561,6 +602,7 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                                                         info["final_critic_obs"][trunc])
                 buf["rew"][t] = r
                 buf["done"][t] = (term | trunc).astype(np.float32)
+                buf["live"][t] = 1.0 - info["scripted"].astype(np.float32)
                 for w in np.flatnonzero(term | trunc):
                     # points and legs FLOWN this episode: a random start's credited legs
                     # (and their points) are taken off, so logs and best.pkl compare
@@ -586,7 +628,13 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
             recent = recent[-200:]
             n_passed = int(cur.passed.sum()) if cur else 0
             raised = cur.update() if cur else False     # harder courses from the next rollout on
-            extra = {"steps": done_steps, "difficulty": cur.difficulty if cur else 1.0}
+            if cur and full_at is None and cur.difficulty >= 1.0:
+                full_at = done_steps                    # full difficulty from the next rollout on
+                if cfg.ramp_after_curriculum:
+                    print("          full difficulty reached: %s now ramp to their values"
+                          % ", ".join(cfg.ramp_after_curriculum))
+            extra = {"steps": done_steps, "difficulty": cur.difficulty if cur else 1.0, "full_at": full_at,
+                     **(meta or {})}
             R = np.array([e[0] for e in recent]) if recent else np.zeros(1)
             P = np.array([e[1] for e in recent]) if recent else np.zeros(1)
             comp = np.array([e[3] for e in recent]) if recent else np.zeros(1)
@@ -644,7 +692,9 @@ def train(cfg: PPOConfig, perturb: PerturbConfig, reward: RewardConfig, run_dir:
                          1000 * max(d.lag_xy_s[1], d.lag_z_s[1], d.lag_yaw_s[1]),
                          *d.gain_xy, *d.thrust, d.drag[1]))
             if sched:
-                print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched))
+                print("          reward weights now: " + "  ".join("%s %.3g" % (k, getattr(env.rcfg, k)) for k in sched)
+                      + ("  (%s held until full difficulty)" % ", ".join(cfg.ramp_after_curriculum)
+                         if cfg.ramp_after_curriculum and full_at is None else ""))
             print("          return by term: " + "  ".join("%s %.1f" % (k, x) for k, x in zip(REWARD_TERMS, terms)))
             agent.save(os.path.join(run_dir, "latest.pkl"), extra)
             # best: the highest mean return of the last 200 episodes (every reward term), or
@@ -892,7 +942,27 @@ def evaluate(path, worlds=16, seed=1234, watch=False, view_world=0, max_time_s=N
     env.close()
 
 
-def main(argv=None):
+def reward_from_args(a: argparse.Namespace) -> RewardConfig:
+    """The RewardConfig the flags a ask for (each term's full value: the schedule starts elsewhere)."""
+    return RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, gate_bonus_ramp=not a.flat_gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
+        miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, finish_bonus_min=a.finish_bonus_min, step_penalty = a.step_penalty,
+        close_call_penalty=a.close_call_penalty,
+        close_call_padding_m=a.close_call_padding,
+        crash_clearance_m=a.crash_clearance,
+        slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
+        align_weight=a.align_weight, look_penalty=a.look_penalty,
+        accel_penalty=a.accel_penalty,
+        action_rate_penalty=a.action_rate_penalty,
+        stall_s=a.stall_s, stall_min_m=a.stall_min_m,
+        stall_penalty=a.stall_penalty, stall_as_crash=a.stall_as_crash,
+        timeout_as_failure=a.timeout_as_failure,
+        finish_at_last_board=not a.require_finish_line,
+        info_weight=a.info_weight, info_yaw_m_per_rad=a.info_yaw_m_per_rad,
+        blind_penalty=a.blind_penalty, blind_forfeit=a.blind_forfeit,
+        unseen_penalty=a.unseen_penalty, unseen_range_m=a.unseen_range)
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--worlds", type=int, default=PPOConfig.worlds)
     ap.add_argument("--steps", type=int, default=PPOConfig.total_steps, help="total env steps")
@@ -927,6 +997,11 @@ def main(argv=None):
     ap.add_argument("--random_start_focus", type=float, default=PPOConfig.random_start_focus,
                     help="with --random_start: the fraction of random starts placed before the "
                          "unknown window, the turnaround behind it, or the first gate back")
+    ap.add_argument("--takeoff_turn", action="store_true",
+                    help="episodes from the layout's start begin with RLRacer's take-off turn: hold "
+                         "the start and yaw to face the first window, then the network flies (as on "
+                         "race day). The turn's frames are left out of the policy loss; --eval "
+                         "keeps the checkpoint's setting")
     ap.add_argument("--init_log_std", type=float, default=PPOConfig.init_log_std,
                     help="the policy's starting log std (exploration noise std = exp of it: "
                          "-0.5 -> 0.61, -1.0 -> 0.37); new runs only, --resume keeps the checkpoint's "
@@ -948,6 +1023,12 @@ def main(argv=None):
     ap.add_argument("--reward_ramp_steps", type=float, default=0,
                     help="env steps over which the --*_start terms reach their values "
                          "(default 0: --steps), then hold")
+    ap.add_argument("--ramp_after_curriculum", nargs="*", default=None, choices=SCHEDULED_TERMS,
+                    metavar="TERM",
+                    help="hold these scheduled terms (each needs its --*_start) at their start value "
+                         "until the curriculum reaches full difficulty, then ramp them over "
+                         "--reward_ramp_steps (0: the steps left). No terms named: %s"
+                         % " ".join(SPEED_TERMS))
     ap.add_argument("--curriculum_start", type=float, default=None,
                     help="start on easy courses: difficulty 0 is the windows on one straight line, close "
                          "together; 1 the real layout with the full --shift, --yaw and --dz. It goes up a stage "
@@ -963,6 +1044,10 @@ def main(argv=None):
                          "it (the most so far), then starts over at the next (default: by steps)")
     ap.add_argument("--run", default="racer", help="runs/<run>/")
     ap.add_argument("--resume", default=None, help="a checkpoint to continue from")
+    ap.add_argument("--finetune", default=None,
+                    help="a checkpoint whose network (and observation normalisers) a NEW run starts "
+                         "from: steps from 0, a fresh optimiser, these flags' reward and courses "
+                         "(finetune_speed.py builds such a run)")
     ap.add_argument("--eval", default=None, metavar="CKPT", help="evaluate a checkpoint instead")
     ap.add_argument("--watch", action="store_true", help="with --eval: draw world 0")
     ap.add_argument("--video", default=None, metavar="PATH",
@@ -1098,7 +1183,17 @@ def main(argv=None):
                          "not past the last board (gate_1_back), the default")
     ap.add_argument("--stall_penalty", type=float, default=RewardConfig.stall_penalty,
                     help="Paid when a stall ends the episode.")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    return run(ap.parse_args(argv), ap)
+
+
+def run(a: argparse.Namespace, ap: argparse.ArgumentParser):
+    """Train (or --eval) with the parsed flags a; ap reports bad combinations. Every
+    checkpoint keeps vars(a) as "args" (finetune_speed.py starts from them)."""
     images = "splat" if a.splat else ("mjx" if a.mjx else ("noise" if a.noise else None))
     if a.eval:
         evaluate(a.eval, worlds=a.worlds, watch=a.watch, images=images,
@@ -1116,7 +1211,7 @@ def main(argv=None):
                     random_start_decay_steps=int(a.steps if a.random_start_decay_steps is None
                                                  else a.random_start_decay_steps),
                     random_start_min_prob=a.random_start_min_prob,
-                    random_start_focus=a.random_start_focus,
+                    random_start_focus=a.random_start_focus, takeoff_turn=a.takeoff_turn,
                     init_log_std=a.init_log_std, final_log_std=a.final_log_std,
                     log_std_decay_steps=int(a.log_std_decay_steps), best_by=a.best_by,
                     accel_penalty_start=a.accel_penalty_start,
@@ -1125,7 +1220,10 @@ def main(argv=None):
                     align_weight_start=a.align_weight_start,
                     close_call_penalty_start=a.close_call_penalty_start,
                     slow_penalty_start=a.slow_penalty_start,
+                    step_penalty_start=a.step_penalty_start, finish_bonus_start=a.finish_bonus_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
+                    ramp_after_curriculum=tuple(() if a.ramp_after_curriculum is None
+                                                else a.ramp_after_curriculum or SPEED_TERMS),
                     curriculum_start=a.curriculum_start, curriculum_stages=a.curriculum_stages,
                     curriculum_pass=a.curriculum_pass, crash_within_curriculum=a.crash_within_curriculum,
                     noise_pos_m=a.noise_pos, noise_z_m=a.noise_z, noise_yaw_deg=a.noise_yaw,
@@ -1145,6 +1243,20 @@ def main(argv=None):
         ap.error("--dyn_curriculum needs --curriculum_start and --dynamics random")
     if a.curriculum_stages < 1 or not 0.0 < a.curriculum_pass <= 1.0:
         ap.error("--curriculum_stages is at least 1, --curriculum_pass over 0 and at most 1")
+    if a.finetune:
+        if a.resume:
+            ap.error("--finetune or --resume, not both")
+        with open(a.finetune, "rb") as fh:
+            cfg.hidden = tuple(pickle.load(fh)["cfg"].get("hidden", cfg.hidden))   # its network's shape
+    if cfg.ramp_after_curriculum:
+        if a.curriculum_start is None:
+            ap.error("--ramp_after_curriculum needs --curriculum_start")
+        unsched = [k for k in cfg.ramp_after_curriculum if getattr(cfg, k + "_start") is None]
+        if unsched:
+            ap.error("--ramp_after_curriculum: %s not scheduled (set %s)"
+                     % (", ".join(unsched), ", ".join("--%s_start" % k for k in unsched)))
+        if "crash_penalty" in cfg.ramp_after_curriculum and cfg.crash_within_curriculum:
+            ap.error("crash_penalty: --ramp_after_curriculum or --crash_within_curriculum, not both")
     print("PPO on RaceVecEnv: %d worlds x %d steps per update, %d steps total -> %s"
           % (cfg.worlds, cfg.rollout, cfg.total_steps, run_dir))
     if cfg.random_start:
@@ -1155,27 +1267,14 @@ def main(argv=None):
                  if cfg.random_start_decay_steps > 0 else "")
               + ("; %.0f%% of them before the window, the turnaround or the first gate back"
                  % (100 * cfg.random_start_focus) if cfg.random_start_focus > 0 else ""))
+    if cfg.takeoff_turn:
+        print("take-off turn: episodes from the start first turn to face the first window (scripted)")
     if cfg.final_log_std is not None:
         print("exploration noise: std %.2f falling linearly to %.2f by step %d (scheduled, not learned)"
               % (math.exp(cfg.init_log_std), math.exp(cfg.final_log_std),
                  cfg.log_std_decay_steps or cfg.total_steps))
-    train(cfg, perturb, RewardConfig(score_weight= a.score_weight, gate_bonus = a.gate_bonus, gate_bonus_ramp=not a.flat_gate_bonus, progress_weight = a.progress_weight, crash_penalty= a.crash_penalty,
-                                     miss_penalty=a.miss_penalty, finish_bonus=a.finish_bonus, finish_bonus_min=a.finish_bonus_min, step_penalty = a.step_penalty,
-                                     close_call_penalty=a.close_call_penalty,
-                                     close_call_padding_m=a.close_call_padding,
-                                     crash_clearance_m=a.crash_clearance,
-                                     slow_penalty=a.slow_penalty, slow_speed_ms=a.slow_speed,
-                                     align_weight=a.align_weight, look_penalty=a.look_penalty,
-                                     accel_penalty=a.accel_penalty,
-                                     action_rate_penalty=a.action_rate_penalty,
-                                     stall_s=a.stall_s, stall_min_m=a.stall_min_m,
-                                     stall_penalty=a.stall_penalty, stall_as_crash=a.stall_as_crash,
-                                     timeout_as_failure=a.timeout_as_failure,
-                                     finish_at_last_board=not a.require_finish_line,
-                                     info_weight=a.info_weight, info_yaw_m_per_rad=a.info_yaw_m_per_rad,
-                                     blind_penalty=a.blind_penalty, blind_forfeit=a.blind_forfeit,
-                                     unseen_penalty=a.unseen_penalty, unseen_range_m=a.unseen_range),
-          run_dir, resume=a.resume)
+    train(cfg, perturb, reward_from_args(a),
+          run_dir, resume=a.resume, init_from=a.finetune, meta={"args": dict(vars(a))})
     return 0
 
 
