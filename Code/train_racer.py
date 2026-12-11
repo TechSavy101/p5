@@ -119,6 +119,8 @@ class PPOConfig:
     slow_penalty_start: Optional[float] = None
     step_penalty_start: Optional[float] = None
     finish_bonus_start: Optional[float] = None
+    miss_penalty_start: Optional[float] = None
+    stall_penalty_start: Optional[float] = None
     reward_ramp_steps: int = 0              # 0: total_steps
     # these scheduled terms hold their start value until the curriculum reaches full difficulty,
     # then ramp to their value over reward_ramp_steps (0: the steps left); empty: all ramp from step 0
@@ -405,7 +407,7 @@ def set_log_std(agent: "PPO", value: float):
 
 
 SCHEDULED_TERMS = ("accel_penalty", "action_rate_penalty", "crash_penalty", "align_weight", "close_call_penalty",
-                   "slow_penalty", "step_penalty", "finish_bonus")
+                   "slow_penalty", "step_penalty", "finish_bonus", "miss_penalty", "stall_penalty")
 # --ramp_after_curriculum with no terms named: the penalties on how the drone flies (speed, jerk)
 SPEED_TERMS = ("slow_penalty", "accel_penalty", "action_rate_penalty")
 
@@ -1221,6 +1223,7 @@ def run(a: argparse.Namespace, ap: argparse.ArgumentParser):
                     close_call_penalty_start=a.close_call_penalty_start,
                     slow_penalty_start=a.slow_penalty_start,
                     step_penalty_start=a.step_penalty_start, finish_bonus_start=a.finish_bonus_start,
+                    miss_penalty_start=a.miss_penalty_start, stall_penalty_start=a.stall_penalty_start,
                     reward_ramp_steps=int(a.reward_ramp_steps),
                     ramp_after_curriculum=tuple(() if a.ramp_after_curriculum is None
                                                 else a.ramp_after_curriculum or SPEED_TERMS),

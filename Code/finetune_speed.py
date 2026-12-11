@@ -17,6 +17,12 @@ What it changes:
     finish_bonus / max_time_s per second, pays for finishing early) are scaled by
     --time_scale; --finish_bonus_min is kept, so finishing at all is still worth as much;
     hovering is charged up to --slow_speed;
+  * failing costs more by as much as time does (--safety_scale, default: the ratio of the
+    new cost of a second to the base's): the crash penalty (and with it a time-out
+    under --timeout_as_failure, and a stall under --stall_as_crash), the stall penalty,
+    the miss penalty and the close-call penalty. A crash saved the base run k seconds'
+    worth of reward for the same risk the finetune pays; scaled together, trading a
+    crash for time is priced as it was, only the pace changes;
   * every scheduled reward term ramps, over the first --ramp_frac of the steps, from where
     the base run had it at the checkpoint to its new value, so the policy is not hit with
     a new objective at once (smooth-flight penalties the base still had ramping in reach
@@ -42,8 +48,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import train_racer as tr                                    # noqa: E402
+from rl_race_env import CONTROL_HZ                          # noqa: E402
 
 # the flags a finetune resets (to train_racer's defaults) before setting its own
+# the failure terms --safety_scale multiplies: RewardConfig field, train_racer flag
+SAFETY = (("crash_penalty", "crash_penalty"), ("stall_penalty", "stall_penalty"),
+          ("miss_penalty", "miss_penalty"), ("close_call_penalty", "close_call_penalty"))
+
 RESET = ("resume", "eval", "curriculum_start", "crash_within_curriculum", "dyn_curriculum",
          "ramp_after_curriculum", "random_start", "final_log_std", "log_std_decay_steps")
 
@@ -102,6 +113,9 @@ def main(argv=None):
                     help="m/s under which --slow_penalty charges (training's sbatch: 0.3)")
     ap.add_argument("--slow_penalty", type=float, default=None,
                     help="per frame when stopped (default: the base run's)")
+    ap.add_argument("--safety_scale", type=float, default=None,
+                    help="x the base's crash, stall, miss and close-call penalties (default: as much "
+                         "as a second's cost went up; 1 keeps them)")
     ap.add_argument("--ramp_frac", type=float, default=0.25,
                     help="share of --steps over which the reward moves from the base's to the new one")
     ap.add_argument("--log_std_end", type=float, default=None,
@@ -142,6 +156,14 @@ def main(argv=None):
     ns.slow_speed = a.slow_speed
     if a.slow_penalty is not None:
         ns.slow_penalty = a.slow_penalty
+    # the failures: as much dearer as a second is (the risk-for-time trade priced as before)
+    def per_second(step, finish):
+        return -step * CONTROL_HZ + finish / ns.max_time
+    sec0 = per_second(base_final.step_penalty, base_final.finish_bonus)
+    sec1 = per_second(ns.step_penalty, ns.finish_bonus)
+    safety = a.safety_scale if a.safety_scale is not None else (sec1 / sec0 if sec0 > 0 else 1.0)
+    for k, flag in SAFETY:
+        setattr(ns, flag, safety * getattr(base_final, k))
     # exploration: the checkpoint's std, held (or falling to --log_std_end)
     log_std = float(np.mean(np.asarray(ckpt["params"]["params"]["log_std"])))
     ns.init_log_std = log_std
@@ -166,9 +188,8 @@ def main(argv=None):
     print("  %d steps, lr %g, exploration std %.3f%s, full difficulty, runs/%s"
           % (ns.steps, ns.lr, math.exp(log_std),
              " -> %.3f" % math.exp(ns.final_log_std) if ns.final_log_std != log_std else " (held)", ns.run))
-    print("  a second now costs %.1f (step) + %.1f (finish bonus slope); was %.1f + %.1f"
-          % (-new.step_penalty * 15, new.finish_bonus / ns.max_time,
-             -base_final.step_penalty * 15, base_final.finish_bonus / ns.max_time))
+    print("  a second now costs %.1f (step %.1f + finish bonus slope %.1f), was %.1f: failures x %.2f"
+          % (sec1, -new.step_penalty * CONTROL_HZ, new.finish_bonus / ns.max_time, sec0, safety))
     print("  reward over the first %d steps: %s" % (ns.reward_ramp_steps, "; ".join(changes) or "unchanged"))
     return tr.run(ns, parser)
 
